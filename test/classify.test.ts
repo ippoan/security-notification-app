@@ -5,6 +5,7 @@ import {
 	parseClassifyConfig,
 	parseMinEvents,
 	summarize,
+	summarizeCounts,
 	classificationSubjectSuffix,
 	renderClassificationLines,
 	renderClassificationMrkdwn,
@@ -193,5 +194,20 @@ describe('rendering helpers', () => {
 		expect(html).toContain('<b>1</b>');
 		expect((html.match(/<li>/g) || []).length).toBe(4); // all 4 categories
 		expect(calls.length).toBeGreaterThan(0); // escaper was invoked
+	});
+});
+
+describe('summarizeCounts', () => {
+	it('sums weighted host counts (same host on several rows) and total from counts', () => {
+		const s = summarizeCounts([
+			{ host: 'alc.ippoan.org', count: 3 },
+			{ host: 'alc.ippoan.org', count: 2 },
+			{ host: 'scanner.evil.ru', count: 4 },
+		]);
+		expect(s.total).toBe(9);
+		expect(s.actionableCount).toBe(4);
+		const byCat = Object.fromEntries(s.buckets.map((b) => [b.category, b]));
+		expect(byCat['public'].hosts).toEqual([{ host: 'alc.ippoan.org', count: 5 }]);
+		expect(byCat['unknown'].count).toBe(4);
 	});
 });

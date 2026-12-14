@@ -106,9 +106,20 @@ export interface ClassifiedSummary {
 	buckets: CategoryBucket[];
 }
 
-/** events を host 分類で集計する。 */
+/** events (1 件 = 1 カウント) を host 分類で集計する。 */
 export function summarize(
 	events: Array<{ host: string }>,
+	cfg: ClassifyConfig = DEFAULT_CLASSIFY_CONFIG,
+): ClassifiedSummary {
+	return summarizeCounts(events.map((e) => ({ host: e.host, count: 1 })), cfg);
+}
+
+/**
+ * host 別の件数 (同じ host が複数行に出てもよい) を host 分類で集計する。
+ * 日次通知は明細の件数でなく、対象期間全体の host 別件数をここに渡す。
+ */
+export function summarizeCounts(
+	rows: Array<{ host: string; count: number }>,
 	cfg: ClassifyConfig = DEFAULT_CLASSIFY_CONFIG,
 ): ClassifiedSummary {
 	const perCategory: Record<AccessCategory, Map<string, number>> = {
@@ -117,9 +128,9 @@ export function summarize(
 		gated: new Map(),
 		public: new Map(),
 	};
-	for (const e of events) {
-		const m = perCategory[classifyHost(e.host, cfg)];
-		m.set(e.host, (m.get(e.host) ?? 0) + 1);
+	for (const r of rows) {
+		const m = perCategory[classifyHost(r.host, cfg)];
+		m.set(r.host, (m.get(r.host) ?? 0) + r.count);
 	}
 
 	// 全 4 カテゴリを常に出す (count 0 の ⚠️要対応 / ❓不明 も通知に表示する)。
@@ -132,7 +143,8 @@ export function summarize(
 	const actionableCount = buckets
 		.filter((b) => b.category === 'access-candidate' || b.category === 'unknown')
 		.reduce((sum, b) => sum + b.count, 0);
-	return { total: events.length, actionableCount, buckets };
+	const total = buckets.reduce((sum, b) => sum + b.count, 0);
+	return { total, actionableCount, buckets };
 }
 
 // host 別の内訳 (全 host を細分表示、上限なし)。0 件カテゴリは "なし"。

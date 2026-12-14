@@ -2,7 +2,7 @@ import { DurableObject, WorkerEntrypoint, RpcTarget } from "cloudflare:workers";
 import {
 	parseClassifyConfig,
 	parseMinEvents,
-	summarize,
+	summarizeCounts,
 	classificationSubjectSuffix,
 	renderClassificationHtml,
 	renderClassificationMrkdwn,
@@ -44,6 +44,55 @@ interface SecurityEvent {
 	ruleName: string;
 }
 
+// 通知の対象にする action。明細と集計で同じ filter を使う。
+const ACTIONS = ['block', 'challenge', 'jschallenge'] as const;
+// 明細 (メールの表・Slack・webhook の events) は zone ごとに新しい順でこの件数まで。
+const DETAIL_LIMIT_PER_ZONE = 100;
+// host 別件数を出すための軽い行 (host と sampleInterval だけ) の上限 = maxPageSize。
+const HOST_ROWS_LIMIT_PER_ZONE = 10000;
+
+/**
+ * 対象期間全体の件数。明細 (limit 付き) の件数ではない。
+ *
+ * - total / byAction: `firewallEventsAdaptiveByTimeGroups` の count (集計クエリ)。
+ *   Free プランの zone では `firewallEventsAdaptiveGroups` が無効
+ *   (settings.enabled=false) で、ByTimeGroups には action / host の dimension が
+ *   無いため、action は filter を変えた alias で 1 本ずつ数える。
+ * - hostCounts: `firewallEventsAdaptive` の host と sampleInterval だけを取り、
+ *   host ごとに sampleInterval を足したもの。ByTimeGroups の count は
+ *   Σ sampleInterval と一致する (2026-12-14 に 2 zone で実測一致)。
+ */
+interface EventStats {
+	start: string;
+	end: string;
+	total: number;
+	byAction: Record<string, number>;
+	hostCounts: Array<{ host: string; count: number }>;
+	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
+	hostRowsTruncated: boolean;
+}
+
+/** 明細だけから stats を作る (テスト送信など、集計を取らない経路用)。 */
+function statsFromEvents(events: SecurityEvent[]): EventStats {
+	const byAction: Record<string, number> = {};
+	for (const e of events) byAction[e.action] = (byAction[e.action] ?? 0) + 1;
+	const times = events.map((e) => e.timestamp).sort();
+	return {
+		start: times[0] ?? '',
+		end: times[times.length - 1] ?? '',
+		total: events.length,
+		byAction,
+		hostCounts: events.map((e) => ({ host: e.host, count: 1 })),
+		hostRowsTruncated: false,
+	};
+}
+
+function actionSummaryText(byAction: Record<string, number>): string {
+	return Object.entries(byAction)
+		.map(([action, count]) => `${action.toUpperCase()}: ${count}`)
+		.join(', ');
+}
+
 export class NotificationManager extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -78,7 +127,7 @@ export class NotificationManager extends DurableObject<Env> {
 			const now = new Date();
 			const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-			const events = await this.fetchSecurityEvents(oneDayAgo, now);
+			const { events, stats } = await this.fetchSecurityReport(oneDayAgo, now);
 
 			// Collect unprocessed events (force=true は全件を対象にする)
 			const unprocessedEvents: SecurityEvent[] = [];
@@ -95,12 +144,15 @@ export class NotificationManager extends DurableObject<Env> {
 			// Send all unprocessed events in a single batch
 			if (unprocessedEvents.length > 0) {
 				const cfg = parseClassifyConfig(this.env as unknown as ClassifyEnv);
-				const summary = summarize(unprocessedEvents, cfg);
+				const summary = summarizeCounts(stats.hostCounts, cfg);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
 				// query 可能。email を開かなくても CCoW セッションから
 				// `cf_logging` MCP で attacker IP / rule / CF Access 分類を確認できる。
 				console.log('security_events_detected', JSON.stringify({
+					total: stats.total,
+					byAction: stats.byAction,
+					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
 					categories: summary.buckets.map((b) => ({ category: b.category, count: b.count })),
@@ -121,7 +173,7 @@ export class NotificationManager extends DurableObject<Env> {
 				// (observability log は残す)。既定 1 = 現状維持。dedupe のため
 				// 通知有無に関わらず processed mark は付ける。
 				if (force || unprocessedEvents.length >= parseMinEvents(this.env as unknown as ClassifyEnv)) {
-					await this.sendNotificationsBatch(unprocessedEvents);
+					await this.sendNotificationsBatch(unprocessedEvents, stats);
 				}
 
 				// Mark all events as processed
@@ -137,7 +189,7 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
-	private async fetchSecurityEvents(startTime: Date, endTime: Date): Promise<SecurityEvent[]> {
+	private async fetchSecurityReport(startTime: Date, endTime: Date): Promise<{ events: SecurityEvent[]; stats: EventStats }> {
 		const zoneIds = this.env.CLOUDFLARE_ZONE_IDS
 			.split(',')
 			.map((s) => s.trim())
@@ -145,17 +197,24 @@ export class NotificationManager extends DurableObject<Env> {
 
 		const apiToken = await readApiToken(this.env);
 		const zoneTagsLiteral = JSON.stringify(zoneIds);
+		const range = `datetime_geq: "${startTime.toISOString()}"
+							datetime_leq: "${endTime.toISOString()}"`;
+		const actionsLiteral = JSON.stringify(ACTIONS);
+		const actionCounts = ACTIONS.map((a) => `
+					count_${a}: firewallEventsAdaptiveByTimeGroups(
+						filter: { ${range} action: "${a}" }
+						limit: 1
+					) { count }`).join('');
 
 		const query = `query {
 			viewer {
 				zones(filter: { zoneTag_in: ${zoneTagsLiteral} }) {
 					firewallEventsAdaptive(
 						filter: {
-							datetime_geq: "${startTime.toISOString()}"
-							datetime_leq: "${endTime.toISOString()}"
-							action_in: ["block", "challenge", "jschallenge"]
+							${range}
+							action_in: ${actionsLiteral}
 						}
-						limit: 100
+						limit: ${DETAIL_LIMIT_PER_ZONE}
 						orderBy: [datetime_DESC]
 					) {
 						rayName
@@ -170,6 +229,16 @@ export class NotificationManager extends DurableObject<Env> {
 						ruleId
 						description
 					}
+					hostRows: firewallEventsAdaptive(
+						filter: {
+							${range}
+							action_in: ${actionsLiteral}
+						}
+						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
+					) {
+						clientRequestHTTPHost
+						sampleInterval
+					}${actionCounts}
 				}
 			}
 		}`;
@@ -193,22 +262,51 @@ export class NotificationManager extends DurableObject<Env> {
 			throw new Error(`GraphQL error: ${data.errors[0].message}`);
 		}
 
-		const zones = data.data?.viewer?.zones ?? [];
-		const events = zones.flatMap((zone: any) => zone.firewallEventsAdaptive ?? []);
+		const zones: any[] = data.data?.viewer?.zones ?? [];
 
-		return events.map((event: any) => ({
-			id: event.rayName,
-			timestamp: event.datetime,
-			action: event.action,
-			clientIP: event.clientIP,
-			country: event.clientCountryName,
-			method: event.clientRequestHTTPMethodName,
-			host: event.clientRequestHTTPHost,
-			uri: event.clientRequestPath,
-			userAgent: event.userAgent || '',
-			ruleId: event.ruleId || '',
-			ruleName: event.description || 'Unknown',
-		}));
+		const byAction: Record<string, number> = {};
+		const hostTotals = new Map<string, number>();
+		let hostRowsTruncated = false;
+		for (const zone of zones) {
+			for (const a of ACTIONS) {
+				const n = zone[`count_${a}`]?.[0]?.count ?? 0;
+				if (n > 0) byAction[a] = (byAction[a] ?? 0) + n;
+			}
+			const rows: any[] = zone.hostRows ?? [];
+			if (rows.length >= HOST_ROWS_LIMIT_PER_ZONE) hostRowsTruncated = true;
+			for (const r of rows) {
+				const host = r.clientRequestHTTPHost;
+				hostTotals.set(host, (hostTotals.get(host) ?? 0) + (r.sampleInterval || 1));
+			}
+		}
+		const stats: EventStats = {
+			start: startTime.toISOString(),
+			end: endTime.toISOString(),
+			total: Object.values(byAction).reduce((sum, n) => sum + n, 0),
+			byAction,
+			hostCounts: Array.from(hostTotals, ([host, count]) => ({ host, count })),
+			hostRowsTruncated,
+		};
+
+		const events: SecurityEvent[] = zones
+			.flatMap((zone: any) => zone.firewallEventsAdaptive ?? [])
+			.map((event: any) => ({
+				id: event.rayName,
+				timestamp: event.datetime,
+				action: event.action,
+				clientIP: event.clientIP,
+				country: event.clientCountryName,
+				method: event.clientRequestHTTPMethodName,
+				host: event.clientRequestHTTPHost,
+				uri: event.clientRequestPath,
+				userAgent: event.userAgent || '',
+				ruleId: event.ruleId || '',
+				ruleName: event.description || 'Unknown',
+			}))
+			// zone をまたいで新しい順に並べ直す (flatMap だと zone ごとの塊になる)
+			.sort((a: SecurityEvent, b: SecurityEvent) => b.timestamp.localeCompare(a.timestamp));
+
+		return { events, stats };
 	}
 
 	async sendNotifications(event: SecurityEvent): Promise<void> {
@@ -218,20 +316,24 @@ export class NotificationManager extends DurableObject<Env> {
 		await this.sendToEndpointsBatch(activeEndpoints, [event]);
 	}
 
-	async sendNotificationsBatch(events: SecurityEvent[]): Promise<void> {
+	async sendNotificationsBatch(events: SecurityEvent[], stats: EventStats = statsFromEvents(events)): Promise<void> {
 		if (events.length === 0) return;
 
 		// Email は endpoint 登録に依存せず常に送る (NOTIFY_EMAIL_TO 宛)
-		await this.sendEmailBatch(events).catch(err =>
+		await this.sendEmailBatch(events, stats).catch(err =>
 			console.error('Failed to send email batch:', err)
 		);
 
 		const endpoints = await this.getEndpoints();
 		const activeEndpoints = endpoints.filter(ep => ep.enabled);
-		await this.sendToEndpointsBatch(activeEndpoints, events);
+		await this.sendToEndpointsBatch(activeEndpoints, events, stats);
 	}
 
-	private async sendToEndpointsBatch(endpoints: NotificationEndpoint[], events: SecurityEvent[]): Promise<void> {
+	private async sendToEndpointsBatch(
+		endpoints: NotificationEndpoint[],
+		events: SecurityEvent[],
+		stats: EventStats = statsFromEvents(events),
+	): Promise<void> {
 		if (events.length === 0) return;
 
 		// Send to each endpoint with all events in a single notification
@@ -240,11 +342,11 @@ export class NotificationManager extends DurableObject<Env> {
 		const promises = endpoints.map(endpoint => {
 			switch (endpoint.type) {
 				case 'webhook':
-					return this.sendWebhookBatch(endpoint.url!, events).catch(err =>
+					return this.sendWebhookBatch(endpoint.url!, events, stats).catch(err =>
 						console.error(`Failed to send batch to webhook ${endpoint.name}:`, err)
 					);
 				case 'slack':
-					return this.sendSlackBatch(endpoint.url!, events).catch(err =>
+					return this.sendSlackBatch(endpoint.url!, events, stats).catch(err =>
 						console.error(`Failed to send batch to Slack ${endpoint.name}:`, err)
 					);
 				case 'email':
@@ -287,18 +389,21 @@ export class NotificationManager extends DurableObject<Env> {
 	// 	}
 	// }
 
-	private async sendWebhookBatch(url: string, events: SecurityEvent[]): Promise<void> {
-		const summary = summarize(events, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+	private async sendWebhookBatch(url: string, events: SecurityEvent[], stats: EventStats): Promise<void> {
+		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
 		const response = await fetch(url, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
 				type: 'cloudflare_security_events_batch',
 				events: events,
-				count: events.length,
+				count: stats.total,
+				byAction: stats.byAction,
+				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
 					categories: summary.buckets,
+					hostRowsTruncated: stats.hostRowsTruncated,
 				},
 				timestamp: new Date().toISOString()
 			})
@@ -309,31 +414,23 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
-	private async sendSlackBatch(url: string, events: SecurityEvent[]): Promise<void> {
-		const eventsSummary = events.reduce((acc, event) => {
-			acc[event.action] = (acc[event.action] || 0) + 1;
-			return acc;
-		}, {} as Record<string, number>);
-
-		const summaryText = Object.entries(eventsSummary)
-			.map(([action, count]) => `${action.toUpperCase()}: ${count}`)
-			.join(', ');
-
-		const summary = summarize(events, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+	private async sendSlackBatch(url: string, events: SecurityEvent[], stats: EventStats): Promise<void> {
+		const summaryText = actionSummaryText(stats.byAction);
+		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
 
 		const blocks: any[] = [
 			{
 				type: 'header',
 				text: {
 					type: 'plain_text',
-					text: `🚨 ${events.length} Security Events Detected`
+					text: `🚨 ${stats.total} Security Events Detected`
 				}
 			},
 			{
 				type: 'section',
 				text: {
 					type: 'mrkdwn',
-					text: `*Summary:* ${summaryText}\n*Time Range (JST):* ${formatJst(events[0].timestamp)} - ${formatJst(events[events.length - 1].timestamp)}`
+					text: `*Summary:* ${summaryText}\n*Time Range (JST):* ${formatJst(stats.start)} - ${formatJst(stats.end)}`
 				}
 			},
 			{
@@ -366,20 +463,20 @@ export class NotificationManager extends DurableObject<Env> {
 			});
 		});
 
-		if (events.length > 5) {
+		if (stats.total > displayEvents.length) {
 			blocks.push({
 				type: 'context',
 				elements: [
 					{
 						type: 'mrkdwn',
-						text: `... and ${events.length - 5} more events`
+						text: `... and ${stats.total - displayEvents.length} more events`
 					}
 				]
 			});
 		}
 
 		const message = {
-			text: `🚨 ${events.length} Security Events Detected`,
+			text: `🚨 ${stats.total} Security Events Detected`,
 			blocks: blocks
 		};
 
@@ -394,20 +491,13 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
-	private async sendEmailBatch(events: SecurityEvent[]): Promise<void> {
-		const eventsSummary = events.reduce((acc, event) => {
-			acc[event.action] = (acc[event.action] || 0) + 1;
-			return acc;
-		}, {} as Record<string, number>);
+	private async sendEmailBatch(events: SecurityEvent[], stats: EventStats): Promise<void> {
+		const summaryText = actionSummaryText(stats.byAction);
+		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}`;
 
-		const summaryText = Object.entries(eventsSummary)
-			.map(([action, count]) => `${action.toUpperCase()}: ${count}`)
-			.join(', ');
-
-		const summary = summarize(events, parseClassifyConfig(this.env as unknown as ClassifyEnv));
-		const subject = `[CF Security] ${events.length} events detected (${summaryText})${classificationSubjectSuffix(summary)}`;
-
-		const rows = events.slice(0, 20).map(e => `
+		const shown = events.slice(0, 20);
+		const rows = shown.map(e => `
 			<tr>
 				<td>${escapeHtml(formatJst(e.timestamp))}</td>
 				<td>${escapeHtml(e.action)}</td>
@@ -419,14 +509,20 @@ export class NotificationManager extends DurableObject<Env> {
 			</tr>
 		`).join('');
 
-		const moreNote = events.length > 20 ? `<p>... and ${events.length - 20} more events</p>` : '';
+		const moreNote = stats.total > shown.length
+			? `<p>... and ${stats.total - shown.length} more events (明細は新しい順に ${shown.length} 件を表示)</p>`
+			: '';
+		const truncatedNote = stats.hostRowsTruncated
+			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類の合計は全件より少ない可能性があります。</p>`
+			: '';
 
 		const html = `<!DOCTYPE html>
 <html><body style="font-family: sans-serif;">
-<h2>🚨 ${events.length} Cloudflare Security Events</h2>
+<h2>🚨 ${stats.total} Cloudflare Security Events</h2>
 <p><b>Summary:</b> ${escapeHtml(summaryText)}</p>
-<p><b>Time range (JST):</b> ${escapeHtml(formatJst(events[events.length - 1].timestamp))} - ${escapeHtml(formatJst(events[0].timestamp))}</p>
+<p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
 ${renderClassificationHtml(summary, escapeHtml)}
+${truncatedNote}
 <table border="1" cellpadding="4" cellspacing="0" style="border-collapse: collapse;">
 	<thead><tr><th>Time (JST)</th><th>Action</th><th>Client IP</th><th>Country</th><th>Method</th><th>Host/URI</th><th>Rule</th></tr></thead>
 	<tbody>${rows}</tbody>
