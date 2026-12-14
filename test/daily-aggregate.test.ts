@@ -1,0 +1,97 @@
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { testEnv, setupTestEnvironment, createTestEndpoint } from './helpers/test-helpers';
+
+// 日次通知の件数は明細 (limit 付き) でなく、集計クエリの count から出す。
+// 12/9 以降、明細が 100 件 x 2 zone で頭打ちになり毎回「200 events」になっていた。
+
+function detail(ray: string, datetime: string, host: string) {
+	return {
+		rayName: ray, datetime, action: 'block', clientIP: '1.1.1.1', clientCountryName: 'US',
+		clientRequestHTTPMethodName: 'GET', clientRequestHTTPHost: host, clientRequestPath: '/',
+		userAgent: 'UA', ruleId: 'r', description: 'd',
+	};
+}
+
+function captureCalls(apiBody: unknown) {
+	const calls: { url: string; body: any }[] = [];
+	(global.fetch as any) = vi.fn(async (url: string, init?: RequestInit) => {
+		calls.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
+		if (url.includes('api.cloudflare.com')) {
+			return new Response(JSON.stringify(apiBody), { status: 200 });
+		}
+		return new Response('OK', { status: 200 });
+	});
+	return calls;
+}
+
+describe('daily totals come from the aggregate query', () => {
+	beforeAll(() => setupTestEnvironment());
+
+	it('uses ByTimeGroups counts and weighted host rows, not the detail length', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-aggregate'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'wh', type: 'webhook', url: 'https://hook.example/wh' }));
+		await stub.addEndpoint(createTestEndpoint({ id: 'sl', type: 'slack', url: 'https://hook.example/slack' }));
+
+		const calls = captureCalls({
+			data: { viewer: { zones: [
+				{
+					firewallEventsAdaptive: [detail('older', '2026-12-14T20:00:00Z', 'alc.ippoan.org')],
+					hostRows: [
+						{ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 3 },
+						{ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 2 },
+					],
+					count_block: [{ count: 5 }],
+					count_challenge: [],
+				},
+				{
+					firewallEventsAdaptive: [detail('newer', '2026-12-14T20:50:00Z', 'scanner.evil.ru')],
+					// sampleInterval が無い行は 1 として数える
+					hostRows: [{ clientRequestHTTPHost: 'scanner.evil.ru' }],
+					count_block: [{ count: 0 }],
+					count_jschallenge: [{ count: 1 }],
+				},
+			] } },
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const api = calls.find((c) => c.url.includes('api.cloudflare.com'))!;
+		expect(api.body.query).toContain('firewallEventsAdaptiveByTimeGroups');
+		expect(api.body.query).toContain('count_block');
+		expect(api.body.query).toContain('limit: 10000');
+
+		const wh = calls.find((c) => c.url === 'https://hook.example/wh')!.body;
+		expect(wh.count).toBe(6);
+		expect(wh.byAction).toEqual({ block: 5, jschallenge: 1 });
+		expect(wh.classification.actionable).toBe(1);
+		expect(wh.classification.hostRowsTruncated).toBe(false);
+		// 集計の対象期間 = 24h
+		expect(Date.parse(wh.range.end) - Date.parse(wh.range.start)).toBe(24 * 60 * 60 * 1000);
+		// 明細は zone をまたいで新しい順
+		expect(wh.events.map((e: any) => e.id)).toEqual(['newer', 'older']);
+
+		const sl = calls.find((c) => c.url === 'https://hook.example/slack')!.body;
+		expect(sl.text).toContain('6 Security Events');
+		expect(JSON.stringify(sl.blocks)).toContain('BLOCK: 5, JSCHALLENGE: 1');
+		expect(JSON.stringify(sl.blocks)).toContain('and 4 more events');
+	});
+
+	it('flags truncated host rows and tolerates zones without aggregate fields', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-aggregate-trunc'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'wh2', type: 'webhook', url: 'https://hook.example/wh2' }));
+
+		const hostRows = Array.from({ length: 10000 }, () => ({ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 1 }));
+		const calls = captureCalls({
+			data: { viewer: { zones: [
+				{ firewallEventsAdaptive: [detail('t1', '2026-12-14T20:00:00Z', 'alc.ippoan.org')], hostRows, count_block: [{ count: 12000 }] },
+				{ firewallEventsAdaptive: [] },
+			] } },
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const wh = calls.find((c) => c.url === 'https://hook.example/wh2')!.body;
+		expect(wh.count).toBe(12000);
+		expect(wh.classification.hostRowsTruncated).toBe(true);
+	});
+});
