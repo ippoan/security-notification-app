@@ -6,6 +6,12 @@ import {
 	classificationSubjectSuffix,
 	renderClassificationHtml,
 	renderClassificationMrkdwn,
+	isGeoBlock,
+	summarizeGeo,
+	geoSubjectSuffix,
+	renderGeoLines,
+	GEO_RULE_PREFIX,
+	type GeoRow,
 	type ClassifyEnv,
 } from "./classify";
 
@@ -68,26 +74,42 @@ interface EventStats {
 	total: number;
 	byAction: Record<string, number>;
 	hostCounts: Array<{ host: string; count: number }>;
+	/** 海外からのアクセスを拒否した分。total / byAction / hostCounts には含まない。 */
+	geo: { total: number; rows: GeoRow[] };
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
 }
 
 /** 明細だけから stats を作る (テスト送信など、集計を取らない経路用)。 */
-function statsFromEvents(events: SecurityEvent[]): EventStats {
+function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
+	const { events, geoEvents } = splitGeo(allEvents);
 	const byAction: Record<string, number> = {};
 	for (const e of events) byAction[e.action] = (byAction[e.action] ?? 0) + 1;
-	const times = events.map((e) => e.timestamp).sort();
+	const times = allEvents.map((e) => e.timestamp).sort();
 	return {
 		start: times[0] ?? '',
 		end: times[times.length - 1] ?? '',
 		total: events.length,
 		byAction,
 		hostCounts: events.map((e) => ({ host: e.host, count: 1 })),
+		geo: {
+			total: geoEvents.length,
+			rows: geoEvents.map((e) => ({ host: e.host, country: e.country, count: 1 })),
+		},
 		hostRowsTruncated: false,
 	};
 }
 
+/** 明細を「海外拒否以外」と「海外拒否」に分ける (順序は保つ)。 */
+function splitGeo(all: SecurityEvent[]): { events: SecurityEvent[]; geoEvents: SecurityEvent[] } {
+	return {
+		events: all.filter((e) => !isGeoBlock(e.ruleName)),
+		geoEvents: all.filter((e) => isGeoBlock(e.ruleName)),
+	};
+}
+
 function actionSummaryText(byAction: Record<string, number>): string {
+	if (Object.keys(byAction).length === 0) return 'なし';
 	return Object.entries(byAction)
 		.map(([action, count]) => `${action.toUpperCase()}: ${count}`)
 		.join(', ');
@@ -152,6 +174,7 @@ export class NotificationManager extends DurableObject<Env> {
 				console.log('security_events_detected', JSON.stringify({
 					total: stats.total,
 					byAction: stats.byAction,
+					geoBlocked: stats.geo.total,
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -200,23 +223,11 @@ export class NotificationManager extends DurableObject<Env> {
 		const range = `datetime_geq: "${startTime.toISOString()}"
 							datetime_leq: "${endTime.toISOString()}"`;
 		const actionsLiteral = JSON.stringify(ACTIONS);
-		const actionCounts = ACTIONS.map((a) => `
-					count_${a}: firewallEventsAdaptiveByTimeGroups(
-						filter: { ${range} action: "${a}" }
-						limit: 1
-					) { count }`).join('');
-
-		const query = `query {
-			viewer {
-				zones(filter: { zoneTag_in: ${zoneTagsLiteral} }) {
-					firewallEventsAdaptive(
-						filter: {
-							${range}
-							action_in: ${actionsLiteral}
-						}
-						limit: ${DETAIL_LIMIT_PER_ZONE}
-						orderBy: [datetime_DESC]
-					) {
+		// 海外拒否は件数が多くなり得るので、明細・集計とも別 alias で取る
+		// (同じ limit を分け合うと、ほかの攻撃の明細が押し出される)。
+		const geoLike = `description_like: "${GEO_RULE_PREFIX}%"`;
+		const notGeo = `description_notlike: "${GEO_RULE_PREFIX}%"`;
+		const detailFields = `
 						rayName
 						datetime
 						action
@@ -227,18 +238,47 @@ export class NotificationManager extends DurableObject<Env> {
 						clientRequestPath
 						userAgent
 						ruleId
-						description
+						description`;
+		const actionCounts = ACTIONS.map((a) => `
+					count_${a}: firewallEventsAdaptiveByTimeGroups(
+						filter: { ${range} action: "${a}" ${notGeo} }
+						limit: 1
+					) { count }`).join('');
+
+		const query = `query {
+			viewer {
+				zones(filter: { zoneTag_in: ${zoneTagsLiteral} }) {
+					firewallEventsAdaptive(
+						filter: { ${range} action_in: ${actionsLiteral} ${notGeo} }
+						limit: ${DETAIL_LIMIT_PER_ZONE}
+						orderBy: [datetime_DESC]
+					) {${detailFields}
+					}
+					geoEvents: firewallEventsAdaptive(
+						filter: { ${range} action_in: ${actionsLiteral} ${geoLike} }
+						limit: ${DETAIL_LIMIT_PER_ZONE}
+						orderBy: [datetime_DESC]
+					) {${detailFields}
 					}
 					hostRows: firewallEventsAdaptive(
-						filter: {
-							${range}
-							action_in: ${actionsLiteral}
-						}
+						filter: { ${range} action_in: ${actionsLiteral} ${notGeo} }
 						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
 					) {
 						clientRequestHTTPHost
 						sampleInterval
-					}${actionCounts}
+					}
+					geoRows: firewallEventsAdaptive(
+						filter: { ${range} action_in: ${actionsLiteral} ${geoLike} }
+						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
+					) {
+						clientRequestHTTPHost
+						clientCountryName
+						sampleInterval
+					}
+					count_geo: firewallEventsAdaptiveByTimeGroups(
+						filter: { ${range} action_in: ${actionsLiteral} ${geoLike} }
+						limit: 1
+					) { count }${actionCounts}
 				}
 			}
 		}`;
@@ -266,6 +306,7 @@ export class NotificationManager extends DurableObject<Env> {
 
 		const byAction: Record<string, number> = {};
 		const hostTotals = new Map<string, number>();
+		const geo: EventStats['geo'] = { total: 0, rows: [] };
 		let hostRowsTruncated = false;
 		for (const zone of zones) {
 			for (const a of ACTIONS) {
@@ -273,7 +314,12 @@ export class NotificationManager extends DurableObject<Env> {
 				if (n > 0) byAction[a] = (byAction[a] ?? 0) + n;
 			}
 			const rows: any[] = zone.hostRows ?? [];
-			if (rows.length >= HOST_ROWS_LIMIT_PER_ZONE) hostRowsTruncated = true;
+			const geoRows: any[] = zone.geoRows ?? [];
+			geo.total += zone.count_geo?.[0]?.count ?? 0;
+			for (const r of geoRows) {
+				geo.rows.push({ host: r.clientRequestHTTPHost, country: r.clientCountryName, count: r.sampleInterval || 1 });
+			}
+			if (Math.max(rows.length, geoRows.length) >= HOST_ROWS_LIMIT_PER_ZONE) hostRowsTruncated = true;
 			for (const r of rows) {
 				const host = r.clientRequestHTTPHost;
 				hostTotals.set(host, (hostTotals.get(host) ?? 0) + (r.sampleInterval || 1));
@@ -285,11 +331,12 @@ export class NotificationManager extends DurableObject<Env> {
 			total: Object.values(byAction).reduce((sum, n) => sum + n, 0),
 			byAction,
 			hostCounts: Array.from(hostTotals, ([host, count]) => ({ host, count })),
+			geo,
 			hostRowsTruncated,
 		};
 
 		const events: SecurityEvent[] = zones
-			.flatMap((zone: any) => zone.firewallEventsAdaptive ?? [])
+			.flatMap((zone: any) => [...(zone.firewallEventsAdaptive ?? []), ...(zone.geoEvents ?? [])])
 			.map((event: any) => ({
 				id: event.rayName,
 				timestamp: event.datetime,
@@ -399,6 +446,7 @@ export class NotificationManager extends DurableObject<Env> {
 				events: events,
 				count: stats.total,
 				byAction: stats.byAction,
+				geoBlocked: summarizeGeo(stats.geo.total, stats.geo.rows),
 				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
@@ -414,7 +462,10 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
-	private async sendSlackBatch(url: string, events: SecurityEvent[], stats: EventStats): Promise<void> {
+	private async sendSlackBatch(url: string, allEvents: SecurityEvent[], stats: EventStats): Promise<void> {
+		const { events } = splitGeo(allEvents);
+		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
+		const headline = `🚨 ${stats.total} Security Events Detected${geoSubjectSuffix(geo)}`;
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
 
@@ -423,7 +474,7 @@ export class NotificationManager extends DurableObject<Env> {
 				type: 'header',
 				text: {
 					type: 'plain_text',
-					text: `🚨 ${stats.total} Security Events Detected`
+					text: headline
 				}
 			},
 			{
@@ -441,6 +492,15 @@ export class NotificationManager extends DurableObject<Env> {
 				}
 			}
 		];
+		if (geo.total > 0) {
+			blocks.push({
+				type: 'section',
+				text: {
+					type: 'mrkdwn',
+					text: `*🌏 海外からのアクセス拒否:*\n${renderGeoLines(geo).map((l) => `• ${l}`).join('\n')}`
+				}
+			});
+		}
 
 		// Add details for first 5 events
 		const displayEvents = events.slice(0, 5);
@@ -476,7 +536,7 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 
 		const message = {
-			text: `🚨 ${stats.total} Security Events Detected`,
+			text: headline,
 			blocks: blocks
 		};
 
@@ -491,26 +551,18 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
-	private async sendEmailBatch(events: SecurityEvent[], stats: EventStats): Promise<void> {
+	private async sendEmailBatch(allEvents: SecurityEvent[], stats: EventStats): Promise<void> {
+		const { events, geoEvents } = splitGeo(allEvents);
+		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
-		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}`;
+		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}${geoSubjectSuffix(geo)}`;
 
-		const shown = events.slice(0, 20);
-		const rows = shown.map(e => `
-			<tr>
-				<td>${escapeHtml(formatJst(e.timestamp))}</td>
-				<td>${escapeHtml(e.action)}</td>
-				<td>${escapeHtml(e.clientIP)}</td>
-				<td>${escapeHtml(e.country)}</td>
-				<td>${escapeHtml(e.method)}</td>
-				<td>${escapeHtml(e.host)}${escapeHtml(e.uri)}</td>
-				<td>${escapeHtml(e.ruleName)}</td>
-			</tr>
-		`).join('');
-
-		const moreNote = stats.total > shown.length
-			? `<p>... and ${stats.total - shown.length} more events (明細は新しい順に ${shown.length} 件を表示)</p>`
+		const geoHtml = geo.total > 0
+			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
+<p>国外からの閲覧を止めるルールで拒否した分です。上の件数には含みません。</p>
+<ul>${renderGeoLines(geo).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+${renderEventTable(geoEvents, geo.total)}`
 			: '';
 		const truncatedNote = stats.hostRowsTruncated
 			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類の合計は全件より少ない可能性があります。</p>`
@@ -523,11 +575,8 @@ export class NotificationManager extends DurableObject<Env> {
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
 ${renderClassificationHtml(summary, escapeHtml)}
 ${truncatedNote}
-<table border="1" cellpadding="4" cellspacing="0" style="border-collapse: collapse;">
-	<thead><tr><th>Time (JST)</th><th>Action</th><th>Client IP</th><th>Country</th><th>Method</th><th>Host/URI</th><th>Rule</th></tr></thead>
-	<tbody>${rows}</tbody>
-</table>
-${moreNote}
+${renderEventTable(events, stats.total)}
+${geoHtml}
 </body></html>`;
 
 		const { EmailMessage } = await import("cloudflare:email");
@@ -716,6 +765,31 @@ export default class SecurityNotificationWorker extends WorkerEntrypoint<Env> {
 		const notificationManager = env.NOTIFICATION_MANAGER.get(env.NOTIFICATION_MANAGER.idFromName("global"));
 		await notificationManager.checkAndNotifySecurityEvents();
 	}
+}
+
+/** メールの明細表 (新しい順に 20 件まで)。載せきれない分は件数だけ書く。 */
+function renderEventTable(events: SecurityEvent[], total: number): string {
+	const shown = events.slice(0, 20);
+	if (shown.length === 0) return '<p>新しい明細はありません。</p>';
+	const rows = shown.map(e => `
+			<tr>
+				<td>${escapeHtml(formatJst(e.timestamp))}</td>
+				<td>${escapeHtml(e.action)}</td>
+				<td>${escapeHtml(e.clientIP)}</td>
+				<td>${escapeHtml(e.country)}</td>
+				<td>${escapeHtml(e.method)}</td>
+				<td>${escapeHtml(e.host)}${escapeHtml(e.uri)}</td>
+				<td>${escapeHtml(e.ruleName)}</td>
+			</tr>
+		`).join('');
+	const moreNote = total > shown.length
+		? `<p>... and ${total - shown.length} more events (明細は新しい順に ${shown.length} 件を表示)</p>`
+		: '';
+	return `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse: collapse;">
+	<thead><tr><th>Time (JST)</th><th>Action</th><th>Client IP</th><th>Country</th><th>Method</th><th>Host/URI</th><th>Rule</th></tr></thead>
+	<tbody>${rows}</tbody>
+</table>
+${moreNote}`;
 }
 
 function escapeHtml(s: string): string {

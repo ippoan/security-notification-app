@@ -175,3 +175,49 @@ export function renderClassificationHtml(summary: ClassifiedSummary, escape: (s:
 		.join('');
 	return `<h3>CF Access 観点の分類</h3><ul>${items}</ul>`;
 }
+
+// --- 海外からのアクセス拒否 (WAF カスタムルール) ---
+
+/**
+ * 国外からの閲覧を止める WAF ルールの説明文の先頭。ruleId は zone ごとに違い、
+ * ルールを作り直すと変わるので説明文で見分ける。WAF 側の説明文を変えるときは
+ * ここも変える (一致しないと、海外拒否が通常の件数に混ざる)。
+ */
+export const GEO_RULE_PREFIX = 'Block non-JP';
+
+export function isGeoBlock(ruleName: string): boolean {
+	return ruleName.startsWith(GEO_RULE_PREFIX);
+}
+
+export interface GeoRow {
+	host: string;
+	country: string;
+	count: number;
+}
+
+export interface GeoSummary {
+	total: number;
+	countries: Array<{ name: string; count: number }>;
+	hosts: Array<{ name: string; count: number }>;
+}
+
+/** 海外拒否を国別・host 別 (多い順) にまとめる。total は集計クエリの値を渡す。 */
+export function summarizeGeo(total: number, rows: GeoRow[]): GeoSummary {
+	const tally = (key: 'country' | 'host') => {
+		const m = new Map<string, number>();
+		for (const r of rows) m.set(r[key], (m.get(r[key]) ?? 0) + r.count);
+		return Array.from(m, ([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+	};
+	return { total, countries: tally('country'), hosts: tally('host') };
+}
+
+/** 件名末尾に付ける「海外拒否 N」。0 件なら空文字。 */
+export function geoSubjectSuffix(geo: GeoSummary): string {
+	return geo.total > 0 ? ` 🌏海外拒否 ${geo.total}` : '';
+}
+
+/** 国別・host 別の 2 行。 */
+export function renderGeoLines(geo: GeoSummary): string[] {
+	const line = (items: GeoSummary['hosts']) => items.map((i) => `${i.name} (${i.count})`).join(', ');
+	return [`国別: ${line(geo.countries)}`, `host 別: ${line(geo.hosts)}`];
+}

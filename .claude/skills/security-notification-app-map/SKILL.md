@@ -62,6 +62,7 @@ Slack endpoint へ通知する単一 Worker。
 - **PROD worker 名 `security-notification-app`**: workers.dev は `security-notification-app.m-tama-ramu.workers.dev`。CF dashboard では Variables and secrets に `Secrets Store / CLOUDFLARE_API_TOKEN` binding が出る (PR #12 以前は `Plaintext / CLOUDFLARE_API_TOKEN (空)` だった)。
 - **CF Analytics propagation lag**: firewall events が `firewallEventsAdaptive` に乗るまで 30-90 秒。手動 trigger 直後に attack→trigger しても捕捉できないことがあるので、cron 待ちのほうが確実。
 - **Workers Observability log のキー**: `$metadata.service = security-notification-app` + `$metadata.message includes "security_events_detected"` で過去 attack を query 可能。`messageTemplate` は CF が自動 PII redact (`<IP4>` / `<DOMAIN>` / `<DATETIME>`)、生 IP/host が要るときは `message` を見る。
+- **海外拒否は別枠**: WAF ルール「Block non-JP …」で止めた分は、件名・件数・分類・明細から外し「🌏 海外からのアクセス拒否」にまとめる。見分けは説明文の先頭 (`classify.ts` の `GEO_RULE_PREFIX`)。WAF 側の説明文を変えるとこの仕分けが外れる。
 - **email 本文は上位 20 件で truncate される** (`src/index.ts` の `events.slice(0, 20)` + `... and N more events`)。154 件検出のうち特定 host の全件 (例: 9件+9件) を見たい時、email 本文だけでは足りない。下の「通知メールのトリアージ手順」を使う。
 - **`ACCESS_GATED_PATTERNS` は CF Access の実設定に自動追従しない** (config ベース、live API を叩かないため)。Cloudflare dashboard / `cf-access-mcp` で新規 Access app を host パターンに追加しても、`wrangler.jsonc` 側の `ACCESS_GATED_PATTERNS` を手動で更新しない限り、その host は `*staging*`/`*preview*` 等の `ACCESS_CANDIDATE_PATTERNS` に先に拾われ「⚠️ 要 CF Access 検討」のまま誤表示され続ける。前例: `a483345` (`ui-preview.ippoan.org` 追加) / PR #30 (`*-preview.ippoan.org` 追加、2026-07-05)。新しい Access app を preview/staging/dev 系 host に張ったら、同じ turn で `ACCESS_GATED_PATTERNS` の追記も検討すること。
 

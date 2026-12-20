@@ -94,4 +94,59 @@ describe('daily totals come from the aggregate query', () => {
 		expect(wh.count).toBe(12000);
 		expect(wh.classification.hostRowsTruncated).toBe(true);
 	});
+
+	it('separates non-JP geo blocks from the other events', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-geo'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'gwh', type: 'webhook', url: 'https://hook.example/gwh' }));
+		await stub.addEndpoint(createTestEndpoint({ id: 'gsl', type: 'slack', url: 'https://hook.example/gsl' }));
+		const geoRule = 'Block non-JP access to human-facing sites';
+		const calls = captureCalls({
+			data: { viewer: { zones: [{
+				firewallEventsAdaptive: [detail('scan', '2026-12-14T20:00:00Z', 'alc.ippoan.org')],
+				geoEvents: [{ ...detail('geo', '2026-12-14T20:10:00Z', 'leave.ippoan.org'), description: geoRule }],
+				hostRows: [{ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 1 }],
+				geoRows: [
+					{ clientRequestHTTPHost: 'leave.ippoan.org', clientCountryName: 'US', sampleInterval: 2 },
+					{ clientRequestHTTPHost: 'trouble.ippoan.org', clientCountryName: 'DE' },
+				],
+				count_block: [{ count: 1 }],
+				count_geo: [{ count: 3 }],
+			}] } },
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const query = calls.find((c) => c.url.includes('api.cloudflare.com'))!.body.query;
+		expect(query).toContain('description_notlike: "Block non-JP%"');
+		expect(query).toContain('description_like: "Block non-JP%"');
+
+		const wh = calls.find((c) => c.url === 'https://hook.example/gwh')!.body;
+		expect(wh.count).toBe(1);
+		expect(wh.byAction).toEqual({ block: 1 });
+		expect(wh.geoBlocked).toEqual({
+			total: 3,
+			countries: [{ name: 'US', count: 2 }, { name: 'DE', count: 1 }],
+			hosts: [{ name: 'leave.ippoan.org', count: 2 }, { name: 'trouble.ippoan.org', count: 1 }],
+		});
+
+		const sl = calls.find((c) => c.url === 'https://hook.example/gsl')!.body;
+		expect(sl.text).toBe('🚨 1 Security Events Detected 🌏海外拒否 3');
+		const blocks = JSON.stringify(sl.blocks);
+		expect(blocks).toContain('国別: US (2), DE (1)');
+		// 海外拒否の明細は、ほかのイベントの明細に混ぜない
+		expect(blocks).not.toContain(geoRule);
+	});
+
+	it('handles a batch that has only geo blocks (no aggregate stats)', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-geo-only'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'gwo', type: 'webhook', url: 'https://hook.example/gwo' }));
+		const calls = captureCalls({});
+		await stub.sendNotificationsBatch([{
+			id: 'g', timestamp: '2026-12-14T20:00:00Z', action: 'block', clientIP: '1.1.1.1', country: 'US',
+			method: 'GET', host: 'leave.ippoan.org', uri: '/', userAgent: '', ruleId: 'r', ruleName: 'Block non-JP access',
+		}]);
+		const wh = calls.find((c) => c.url === 'https://hook.example/gwo')!.body;
+		expect(wh.count).toBe(0);
+		expect(wh.geoBlocked.total).toBe(1);
+	});
 });
