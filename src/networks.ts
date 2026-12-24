@@ -5,7 +5,20 @@
  * WAF ルール「Block scanner hosting networks」で網ごと止めている AS。
  * 表に印を付けるためだけの写しなので、WAF 側を変えたらここも合わせる。
  */
-export const BLOCKED_ASNS: ReadonlySet<number> = new Set([216014, 48090, 47890, 197170, 218785]);
+export const BLOCKED_ASNS: ReadonlySet<number> = new Set([
+	216014, // BESTDC
+	48090, 47890, // TECHOFF SRV
+	197170, // TechTies
+	218785, // TC DATACENTER
+	209605, // UAB Host Baltic
+	9009, // M247
+	132203, // 6 COLLYER QUAY (Tencent)
+	14061, // DigitalOcean
+	18450, // DEDIK SERVICES
+	211298, // Driftnet
+	24940, // Hetzner
+	32934, // Meta (SNS のリンクのプレビューも止まる)
+]);
 /** 自分の Cloud Run や Claude も同じ網から来るので、網ごとは止められない相手。 */
 export const SHARED_CLOUD_ASNS: ReadonlySet<number> = new Set([
 	396982, 15169, // Google
