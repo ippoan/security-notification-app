@@ -63,6 +63,7 @@ Slack endpoint へ通知する単一 Worker。
 - **CF Analytics propagation lag**: firewall events が `firewallEventsAdaptive` に乗るまで 30-90 秒。手動 trigger 直後に attack→trigger しても捕捉できないことがあるので、cron 待ちのほうが確実。
 - **Workers Observability log のキー**: `$metadata.service = security-notification-app` + `$metadata.message includes "security_events_detected"` で過去 attack を query 可能。`messageTemplate` は CF が自動 PII redact (`<IP4>` / `<DOMAIN>` / `<DATETIME>`)、生 IP/host が要るときは `message` を見る。
 - **海外拒否は別枠**: WAF ルール「Block non-JP …」で止めた分は、件名・件数・分類・明細から外し「🌏 海外からのアクセス拒否」にまとめる。見分けは説明文の先頭 (`classify.ts` の `GEO_RULE_PREFIX`)。WAF 側の説明文を変えるとこの仕分けが外れる。
+- **遮断ルール別の件数**: 自分で入れた WAF ルールは `classify.ts` の `OWN_RULES` (説明文の先頭) で見分け、0 件でも必ず出す。WAF のルールを足す・説明文を変えるときはここも直す (外れると「Cloudflare の標準ルール」側に入る)。WAF は最初に当たったルールだけを記録するので、後ろの順のルールは少なめに出る。
 - **email 本文は上位 20 件で truncate される** (`src/index.ts` の `events.slice(0, 20)` + `... and N more events`)。154 件検出のうち特定 host の全件 (例: 9件+9件) を見たい時、email 本文だけでは足りない。下の「通知メールのトリアージ手順」を使う。
 - **「済み」は CF Access の実設定に追従する**: token に `Access: Apps and Policies Read` が要る。`*` は `.` をまたがない (`*-staging.ippoan.org` は `alarm.notify-staging.ippoan.org` を守らない)。より具体的な host の app が勝ち、bypass + everyone の app は「公開」、path だけの app は数えない。一覧を取れなかった回だけ `ACCESS_GATED_PATTERNS` (手書き) で分類し、通知に「一覧を取れなかった」と出る = token の権限を見る signal。
 

@@ -274,3 +274,53 @@ export function renderGeoLines(geo: GeoSummary): string[] {
 	const line = (items: GeoSummary['hosts']) => items.map((i) => `${i.name} (${i.count})`).join(', ');
 	return [`国別: ${line(geo.countries)}`, `host 別: ${line(geo.hosts)}`];
 }
+
+// --- 遮断ルール別の件数 ---
+
+/**
+ * 自分で入れた WAF カスタムルール。0 件の日も必ず通知に出す (効いているかを見るため)。
+ * ruleId は zone ごとに違うので説明文の先頭で見分け、zone をまたいで合算する。
+ * WAF 側で説明文を変える・ルールを足すときは、ここも合わせる。
+ */
+export const OWN_RULES: ReadonlyArray<{ prefix: string; label: string }> = [
+	{ prefix: 'Block scanner hosting networks', label: 'スキャン業者の網' },
+	{ prefix: 'Block scanner paths', label: '探られるパス (.env/.git など)' },
+	{ prefix: GEO_RULE_PREFIX, label: '海外からの閲覧' },
+	{ prefix: 'Block ports other than', label: '80/443 以外のポート' },
+];
+// 自分のルール以外 (Cloudflare の標準ルール) は種類が多いので、多い順にこの数まで。
+const OTHER_RULES_LIMIT = 10;
+
+export interface RuleSummary {
+	/** OWN_RULES の順。0 件も含む。 */
+	own: Array<{ name: string; count: number }>;
+	/** それ以外のルール (多い順、全件)。 */
+	others: Array<{ name: string; count: number }>;
+}
+
+/** 行 (ルールの説明文と件数) をルール別に合算する。 */
+export function summarizeRules(rows: Array<{ rule: string; count: number }>): RuleSummary {
+	const own = OWN_RULES.map((r) => ({ name: r.label, count: 0 }));
+	const others = new Map<string, number>();
+	for (const { rule, count } of rows) {
+		const i = OWN_RULES.findIndex((r) => rule.startsWith(r.prefix));
+		if (i >= 0) own[i].count += count;
+		else others.set(rule, (others.get(rule) ?? 0) + count);
+	}
+	return {
+		own,
+		others: Array.from(others, ([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
+	};
+}
+
+/** 1 ルール 1 行。末尾に標準ルールの合計と上位の内訳。 */
+export function renderRuleLines(summary: RuleSummary): string[] {
+	const total = summary.others.reduce((sum, r) => sum + r.count, 0);
+	const shown = summary.others.slice(0, OTHER_RULES_LIMIT).map((r) => `${r.name} (${r.count})`);
+	const rest = summary.others.length - shown.length;
+	if (rest > 0) shown.push(`ほか ${rest} 種類`);
+	return [
+		...summary.own.map((r) => `${r.name}: ${r.count}`),
+		`Cloudflare の標準ルール: ${total}${shown.length > 0 ? ` — ${shown.join(', ')}` : ''}`,
+	];
+}
