@@ -20,6 +20,13 @@ import {
 	type AccessApp,
 	type AccessRule,
 } from "./classify";
+import {
+	parsePassedNetworks,
+	passedNetworksQuery,
+	renderNetworksHtml,
+	summarizeNetworks,
+	type NetworkRow,
+} from "./networks";
 
 // CF Secrets Store binding (`secrets_store_secrets`) is exposed in production
 // as an object with async `.get()`. In vitest (miniflare lacks a Secrets Store
@@ -84,6 +91,10 @@ interface EventStats {
 	geo: { total: number; rows: GeoRow[] };
 	/** 遮断ルール別の件数の元になる行 (海外拒否も含む)。 */
 	ruleRows: Array<{ rule: string; count: number }>;
+	/** WAF で遮断した分の接続元 (AS・国別)。 */
+	blockedNetworks?: NetworkRow[];
+	/** Worker まで届いて 404 になった分の接続元。null = 取れなかった、無し = 取りに行かない経路。 */
+	passedNetworks?: NetworkRow[] | null;
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
 	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
@@ -179,6 +190,7 @@ export class NotificationManager extends DurableObject<Env> {
 			// Send all unprocessed events in a single batch
 			if (unprocessedEvents.length > 0) {
 				stats.access = await this.fetchAccessRules();
+				stats.passedNetworks = await this.fetchPassedNetworks(oneDayAgo, now);
 				const summary = this.classify(stats);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
@@ -189,6 +201,7 @@ export class NotificationManager extends DurableObject<Env> {
 					byAction: stats.byAction,
 					geoBlocked: stats.geo.total,
 					rules: summarizeRules(stats.ruleRows),
+					networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []).slice(0, 30),
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -262,6 +275,31 @@ export class NotificationManager extends DurableObject<Env> {
 		}
 	}
 
+	/**
+	 * Worker が 404 を返した分の接続元を Workers Observability から取る
+	 * (Free プランの zone の HTTP 集計には AS の項目が無い)。
+	 * token に Observability の読み取りが要る。取れなくても通知は止めない (null)。
+	 */
+	private async fetchPassedNetworks(startTime: Date, endTime: Date): Promise<NetworkRow[] | null> {
+		try {
+			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
+			const response = await fetch(
+				`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/observability/telemetry/query`,
+				{
+					method: 'POST',
+					headers: { 'Authorization': `Bearer ${await readApiToken(this.env)}`, 'Content-Type': 'application/json' },
+					body: JSON.stringify(passedNetworksQuery(startTime, endTime)),
+					signal: AbortSignal.timeout(30000),
+				},
+			);
+			if (!response.ok) throw new Error(`Observability API error: ${response.status}`);
+			return parsePassedNetworks(await response.json());
+		} catch (error) {
+			console.error('Failed to fetch networks from Workers Observability:', error);
+			return null;
+		}
+	}
+
 	private async fetchSecurityReport(startTime: Date, endTime: Date): Promise<{ events: SecurityEvent[]; stats: EventStats }> {
 		const zoneIds = this.env.CLOUDFLARE_ZONE_IDS
 			.split(',')
@@ -315,7 +353,10 @@ export class NotificationManager extends DurableObject<Env> {
 						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
 					) {
 						clientRequestHTTPHost
+						clientCountryName
 						description
+						clientAsn
+						clientASNDescription
 						sampleInterval
 					}
 					geoRows: firewallEventsAdaptive(
@@ -325,6 +366,8 @@ export class NotificationManager extends DurableObject<Env> {
 						clientRequestHTTPHost
 						clientCountryName
 						description
+						clientAsn
+						clientASNDescription
 						sampleInterval
 					}
 					count_geo: firewallEventsAdaptiveByTimeGroups(
@@ -360,6 +403,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const hostTotals = new Map<string, number>();
 		const geo: EventStats['geo'] = { total: 0, rows: [] };
 		const ruleTotals = new Map<string, number>();
+		const blockedNetworks: NetworkRow[] = [];
 		let hostRowsTruncated = false;
 		for (const zone of zones) {
 			for (const a of ACTIONS) {
@@ -372,6 +416,12 @@ export class NotificationManager extends DurableObject<Env> {
 			for (const r of [...rows, ...geoRows]) {
 				const rule = r.description || 'Unknown';
 				ruleTotals.set(rule, (ruleTotals.get(rule) ?? 0) + (r.sampleInterval || 1));
+				blockedNetworks.push({
+					asn: Number(r.clientAsn),
+					name: r.clientASNDescription || '',
+					country: r.clientCountryName,
+					count: r.sampleInterval || 1,
+				});
 			}
 			for (const r of geoRows) {
 				geo.rows.push({ host: r.clientRequestHTTPHost, country: r.clientCountryName, count: r.sampleInterval || 1 });
@@ -390,6 +440,7 @@ export class NotificationManager extends DurableObject<Env> {
 			hostCounts: Array.from(hostTotals, ([host, count]) => ({ host, count })),
 			geo,
 			ruleRows: Array.from(ruleTotals, ([rule, count]) => ({ rule, count })),
+			blockedNetworks,
 			hostRowsTruncated,
 		};
 
@@ -506,6 +557,7 @@ export class NotificationManager extends DurableObject<Env> {
 				byAction: stats.byAction,
 				geoBlocked: summarizeGeo(stats.geo.total, stats.geo.rows),
 				rules: summarizeRules(stats.ruleRows),
+				networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []),
 				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
@@ -635,6 +687,14 @@ ${renderEventTable(geoEvents, geo.total)}`
 			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類とルール別の合計は全件より少ない可能性があります。</p>`
 			: '';
 
+		const networksHtml = stats.blockedNetworks
+			? renderNetworksHtml(
+				summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks),
+				Array.isArray(stats.passedNetworks),
+				escapeHtml,
+			)
+			: '';
+
 		const html = `<!DOCTYPE html>
 <html><body style="font-family: sans-serif;">
 <h2>🚨 ${stats.total} Cloudflare Security Events</h2>
@@ -645,6 +705,7 @@ ${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
 <h3>遮断ルール別の件数</h3>
 <ul>${renderRuleLines(summarizeRules(stats.ruleRows)).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 <p>海外拒否も含みます。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
+${networksHtml}
 ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}
