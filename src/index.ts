@@ -11,6 +11,8 @@ import {
 	geoSubjectSuffix,
 	renderGeoLines,
 	GEO_RULE_PREFIX,
+	summarizeRules,
+	renderRuleLines,
 	accessRulesFromApps,
 	type GeoRow,
 	type ClassifyEnv,
@@ -80,6 +82,8 @@ interface EventStats {
 	hostCounts: Array<{ host: string; count: number }>;
 	/** 海外からのアクセスを拒否した分。total / byAction / hostCounts には含まない。 */
 	geo: { total: number; rows: GeoRow[] };
+	/** 遮断ルール別の件数の元になる行 (海外拒否も含む)。 */
+	ruleRows: Array<{ rule: string; count: number }>;
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
 	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
@@ -104,6 +108,7 @@ function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
 			total: geoEvents.length,
 			rows: geoEvents.map((e) => ({ host: e.host, country: e.country, count: 1 })),
 		},
+		ruleRows: allEvents.map((e) => ({ rule: e.ruleName, count: 1 })),
 		hostRowsTruncated: false,
 	};
 }
@@ -183,6 +188,7 @@ export class NotificationManager extends DurableObject<Env> {
 					total: stats.total,
 					byAction: stats.byAction,
 					geoBlocked: stats.geo.total,
+					rules: summarizeRules(stats.ruleRows),
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -309,6 +315,7 @@ export class NotificationManager extends DurableObject<Env> {
 						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
 					) {
 						clientRequestHTTPHost
+						description
 						sampleInterval
 					}
 					geoRows: firewallEventsAdaptive(
@@ -317,6 +324,7 @@ export class NotificationManager extends DurableObject<Env> {
 					) {
 						clientRequestHTTPHost
 						clientCountryName
+						description
 						sampleInterval
 					}
 					count_geo: firewallEventsAdaptiveByTimeGroups(
@@ -351,6 +359,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const byAction: Record<string, number> = {};
 		const hostTotals = new Map<string, number>();
 		const geo: EventStats['geo'] = { total: 0, rows: [] };
+		const ruleTotals = new Map<string, number>();
 		let hostRowsTruncated = false;
 		for (const zone of zones) {
 			for (const a of ACTIONS) {
@@ -360,6 +369,10 @@ export class NotificationManager extends DurableObject<Env> {
 			const rows: any[] = zone.hostRows ?? [];
 			const geoRows: any[] = zone.geoRows ?? [];
 			geo.total += zone.count_geo?.[0]?.count ?? 0;
+			for (const r of [...rows, ...geoRows]) {
+				const rule = r.description || 'Unknown';
+				ruleTotals.set(rule, (ruleTotals.get(rule) ?? 0) + (r.sampleInterval || 1));
+			}
 			for (const r of geoRows) {
 				geo.rows.push({ host: r.clientRequestHTTPHost, country: r.clientCountryName, count: r.sampleInterval || 1 });
 			}
@@ -376,6 +389,7 @@ export class NotificationManager extends DurableObject<Env> {
 			byAction,
 			hostCounts: Array.from(hostTotals, ([host, count]) => ({ host, count })),
 			geo,
+			ruleRows: Array.from(ruleTotals, ([rule, count]) => ({ rule, count })),
 			hostRowsTruncated,
 		};
 
@@ -491,6 +505,7 @@ export class NotificationManager extends DurableObject<Env> {
 				count: stats.total,
 				byAction: stats.byAction,
 				geoBlocked: summarizeGeo(stats.geo.total, stats.geo.rows),
+				rules: summarizeRules(stats.ruleRows),
 				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
@@ -534,6 +549,13 @@ export class NotificationManager extends DurableObject<Env> {
 				text: {
 					type: 'mrkdwn',
 					text: `*CF Access 分類:*\n${renderClassificationMrkdwn(summary)}${stats.access === null ? `\n${ACCESS_FALLBACK_NOTE}` : ''}`
+				}
+			},
+			{
+				type: 'section',
+				text: {
+					type: 'mrkdwn',
+					text: `*遮断ルール別:*\n${renderRuleLines(summarizeRules(stats.ruleRows)).map((l) => `• ${l}`).join('\n')}`.slice(0, 3000)
 				}
 			}
 		];
@@ -610,7 +632,7 @@ export class NotificationManager extends DurableObject<Env> {
 ${renderEventTable(geoEvents, geo.total)}`
 			: '';
 		const truncatedNote = stats.hostRowsTruncated
-			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類の合計は全件より少ない可能性があります。</p>`
+			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類とルール別の合計は全件より少ない可能性があります。</p>`
 			: '';
 
 		const html = `<!DOCTYPE html>
@@ -620,6 +642,9 @@ ${renderEventTable(geoEvents, geo.total)}`
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
 ${renderClassificationHtml(summary, escapeHtml)}
 ${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
+<h3>遮断ルール別の件数</h3>
+<ul>${renderRuleLines(summarizeRules(stats.ruleRows)).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+<p>海外拒否も含みます。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
 ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}
