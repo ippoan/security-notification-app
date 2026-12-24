@@ -11,8 +11,12 @@ import {
 	geoSubjectSuffix,
 	renderGeoLines,
 	GEO_RULE_PREFIX,
+	accessRulesFromApps,
 	type GeoRow,
 	type ClassifyEnv,
+	type ClassifiedSummary,
+	type AccessApp,
+	type AccessRule,
 } from "./classify";
 
 // CF Secrets Store binding (`secrets_store_secrets`) is exposed in production
@@ -78,7 +82,11 @@ interface EventStats {
 	geo: { total: number; rows: GeoRow[] };
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
+	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
+	access?: AccessRule[] | null;
 }
+
+const ACCESS_FALLBACK_NOTE = '※ CF Access の一覧を取れなかったため、手書きの一覧 (ACCESS_GATED_PATTERNS) で分類しています。';
 
 /** 明細だけから stats を作る (テスト送信など、集計を取らない経路用)。 */
 function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
@@ -165,8 +173,8 @@ export class NotificationManager extends DurableObject<Env> {
 			
 			// Send all unprocessed events in a single batch
 			if (unprocessedEvents.length > 0) {
-				const cfg = parseClassifyConfig(this.env as unknown as ClassifyEnv);
-				const summary = summarizeCounts(stats.hostCounts, cfg);
+				stats.access = await this.fetchAccessRules();
+				const summary = this.classify(stats);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
 				// query 可能。email を開かなくても CCoW セッションから
@@ -209,6 +217,42 @@ export class NotificationManager extends DurableObject<Env> {
 			}
 		} catch (error) {
 			console.error('Error checking security events:', error);
+		}
+	}
+
+	/** host 別件数を分類する。Access の実設定があればそれで、無ければ手書きの一覧で決める。 */
+	private classify(stats: EventStats): ClassifiedSummary {
+		return summarizeCounts(stats.hostCounts, {
+			...parseClassifyConfig(this.env as unknown as ClassifyEnv),
+			access: stats.access ?? undefined,
+		});
+	}
+
+	/**
+	 * CF Access の app の一覧を取る (token に Access: Apps and Policies Read が要る)。
+	 * 分類のためだけの値なので、取れなくても通知は止めない (null)。
+	 */
+	private async fetchAccessRules(): Promise<AccessRule[] | null> {
+		try {
+			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
+			const apiToken = await readApiToken(this.env);
+			const apps: AccessApp[] = [];
+			for (let page = 1, totalPages = 1; page <= totalPages; page++) {
+				const response = await fetch(
+					`https://api.cloudflare.com/client/v4/accounts/${accountId}/access/apps?per_page=100&page=${page}`,
+					{ headers: { 'Authorization': `Bearer ${apiToken}` }, signal: AbortSignal.timeout(15000) },
+				);
+				const body = await response.json() as { result?: AccessApp[]; result_info?: { total_pages?: number } };
+				if (!response.ok || !Array.isArray(body.result)) {
+					throw new Error(`Access API error: ${response.status}`);
+				}
+				apps.push(...body.result);
+				totalPages = body.result_info?.total_pages ?? 1;
+			}
+			return accessRulesFromApps(apps);
+		} catch (error) {
+			console.error('Failed to fetch CF Access apps:', error);
+			return null;
 		}
 	}
 
@@ -437,7 +481,7 @@ export class NotificationManager extends DurableObject<Env> {
 	// }
 
 	private async sendWebhookBatch(url: string, events: SecurityEvent[], stats: EventStats): Promise<void> {
-		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+		const summary = this.classify(stats);
 		const response = await fetch(url, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -452,6 +496,7 @@ export class NotificationManager extends DurableObject<Env> {
 					actionable: summary.actionableCount,
 					categories: summary.buckets,
 					hostRowsTruncated: stats.hostRowsTruncated,
+					source: stats.access ? 'access-api' : 'patterns',
 				},
 				timestamp: new Date().toISOString()
 			})
@@ -467,7 +512,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
 		const headline = `🚨 ${stats.total} Security Events Detected${geoSubjectSuffix(geo)}`;
 		const summaryText = actionSummaryText(stats.byAction);
-		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+		const summary = this.classify(stats);
 
 		const blocks: any[] = [
 			{
@@ -488,7 +533,7 @@ export class NotificationManager extends DurableObject<Env> {
 				type: 'section',
 				text: {
 					type: 'mrkdwn',
-					text: `*CF Access 分類:*\n${renderClassificationMrkdwn(summary)}`
+					text: `*CF Access 分類:*\n${renderClassificationMrkdwn(summary)}${stats.access === null ? `\n${ACCESS_FALLBACK_NOTE}` : ''}`
 				}
 			}
 		];
@@ -555,7 +600,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const { events, geoEvents } = splitGeo(allEvents);
 		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
 		const summaryText = actionSummaryText(stats.byAction);
-		const summary = summarizeCounts(stats.hostCounts, parseClassifyConfig(this.env as unknown as ClassifyEnv));
+		const summary = this.classify(stats);
 		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}${geoSubjectSuffix(geo)}`;
 
 		const geoHtml = geo.total > 0
@@ -574,6 +619,7 @@ ${renderEventTable(geoEvents, geo.total)}`
 <p><b>Summary:</b> ${escapeHtml(summaryText)}</p>
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
 ${renderClassificationHtml(summary, escapeHtml)}
+${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
 ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}

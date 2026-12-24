@@ -4,16 +4,23 @@
 // 「この host は CF Access 対応が必要か / 不明か」のトリアージ情報を載せる。
 // すべて副作用なし = vitest で全分岐を網羅テストする (coverage 100% gate)。
 //
-// 注意: 「gated (= 既に CF Access 済み)」判定は **config (host パターン)** ベース。
-// 本 module は live な CF Access API を叩かない (worker の token は Security
-// Events Read scope のみ)。よって config の gated パターンに載っていない
-// 既 gated host は `access-candidate` / `public` に誤分類され得る = あくまで
-// トリアージのヒント。正確な突合は将来 Access:read token + API 連携で拡張可能。
+// 「gated (= 既に CF Access 済み)」は CF Access の app の一覧 (`accessRulesFromApps`)
+// で決める。一覧を取れなかったときだけ config の gated パターン (手書き) に倒す。
 
 export type AccessCategory = 'access-candidate' | 'unknown' | 'gated' | 'public';
 
+/** CF Access の app 1 つが host 全体に掛けている設定。 */
+export interface AccessRule {
+	/** app の host (`*` は 1 段分だけ)。 */
+	pattern: string;
+	/** 全員を素通しにする (bypass + everyone)。わざと公開している host。 */
+	open: boolean;
+}
+
 export interface ClassifyConfig {
-	/** 既に CF Access で保護済みとみなす host パターン。 */
+	/** CF Access の実設定。あればこちらで決め、`gated` は見ない。 */
+	access?: AccessRule[];
+	/** 既に CF Access で保護済みとみなす host パターン (`access` を取れないときの代わり)。 */
 	gated: string[];
 	/** dev/staging/internal 風で「Access 対応を検討すべき」host パターン。 */
 	candidate: string[];
@@ -60,9 +67,55 @@ function matchesAny(host: string, patterns: string[]): boolean {
 	return patterns.some((p) => matchHostPattern(host, p));
 }
 
-/** host を CF Access 観点の 4 カテゴリに分類する (gated を最優先で判定)。 */
-export function classifyHost(host: string, cfg: ClassifyConfig = DEFAULT_CLASSIFY_CONFIG): AccessCategory {
-	if (matchesAny(host, cfg.gated)) return 'gated';
+/** CF Access の API が返す app のうち、分類に使う欄だけ。 */
+export interface AccessApp {
+	type?: string;
+	domain?: string;
+	self_hosted_domains?: string[];
+	policies?: Array<{ decision?: string; include?: Array<Record<string, unknown>> }>;
+}
+
+/**
+ * app の一覧を host 全体のルールにする。path 付き (`host/api`) は host の一部にしか
+ * 効かないので使わない (`host/` と `host/*` は host 全体)。
+ */
+export function accessRulesFromApps(apps: AccessApp[]): AccessRule[] {
+	return apps
+		.filter((a) => a.type === 'self_hosted')
+		.flatMap((a) => {
+			const open = (a.policies ?? []).some(
+				(p) => p.decision === 'bypass' && (p.include ?? []).some((i) => 'everyone' in i),
+			);
+			return (a.self_hosted_domains ?? [a.domain ?? ''])
+				.map((d) => d.replace(/\/\*?$/, ''))
+				.filter((d) => d !== '' && !d.includes('/'))
+				.map((pattern) => ({ pattern, open }));
+		});
+}
+
+/** host に効く app。Access と同じく `*` は `.` をまたがず、より具体的な host が勝つ。 */
+export function findAccessRule(host: string, rules: AccessRule[]): AccessRule | undefined {
+	const matches = (pattern: string) => {
+		const escaped = pattern
+			.toLowerCase()
+			.replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+			.replace(/\*/g, '[^.]*');
+		return new RegExp(`^${escaped}$`).test(host.toLowerCase());
+	};
+	const rank = (r: AccessRule) => (r.pattern.includes('*') ? 0 : 1000) + r.pattern.length;
+	return rules.filter((r) => matches(r.pattern)).sort((a, b) => rank(b) - rank(a))[0];
+}
+
+/** host を CF Access 観点の 4 カテゴリに分類する (Access の設定を最優先で判定)。 */
+export function classifyHost(hostWithPort: string, cfg: ClassifyConfig = DEFAULT_CLASSIFY_CONFIG): AccessCategory {
+	// 標準でないポートに来た event の host には `:8080` 等が付く
+	const host = hostWithPort.replace(/:\d+$/, '');
+	if (cfg.access) {
+		const rule = findAccessRule(host, cfg.access);
+		if (rule) return rule.open ? 'public' : 'gated';
+	} else if (matchesAny(host, cfg.gated)) {
+		return 'gated';
+	}
 	if (matchesAny(host, cfg.candidate)) return 'access-candidate';
 	if (matchesAny(host, cfg.public)) return 'public';
 	return 'unknown';

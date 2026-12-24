@@ -54,6 +54,9 @@
 		"CLOUDFLARE_ZONE_IDS": "2eb0f540aaf601916d2749c88ad005aa,f95be7b0a4ca5b49ed6ca5dd448511b0",
 		"NOTIFY_EMAIL_FROM": "security-alert@mtamaramu.com",
 		"NOTIFY_EMAIL_TO": "m.tama.ramu@gmail.com",
+		// CF Access の app の一覧を引く account (分類は一覧の実設定で決める)
+		"CLOUDFLARE_ACCOUNT_ID": "24b45709d060d957340180e995f0d373",
+		// 一覧を取れなかったときだけ使う手書きの代わり。
 		// CF Access 済みとみなす host (分類で ✅ 扱い)。default + mtamaramu staging 系
 		// (staging.hono-logi / staging-durable-object-test 等、CF Access 適用済み) を追加。
 		// preview-*.ippoan.org は Access app "release-wave-preview" (2026-07-10)、

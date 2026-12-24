@@ -108,8 +108,8 @@ POST /api/check-events
 |---|---|
 | ⚠️ 要 CF Access 検討 | dev/staging/internal 風だが Access 未適用の host (= 対応候補) |
 | ❓ 不明 (要確認) | どのパターンにも当てはまらない host (= 人間が分類する対象) |
-| ✅ CF Access 済み | 既に Access で保護済みとみなす host |
-| 🌐 公開 (Access 不要) | 公開本番。WAF/Bot で対処 |
+| ✅ CF Access 済み | host 全体に Access の app が付いている host |
+| 🌐 公開 (Access 不要) | 公開本番 (Access で全員を素通しにしている host を含む)。WAF/Bot で対処 |
 
 - email 件名には actionable (要検討 + 不明) 件数が ` ⚠️要対応 N` として付く。
 - 分類ロジックは `src/classify.ts` (pure module、副作用なし)。host パターンは
@@ -117,13 +117,14 @@ POST /api/check-events
 
 | var | デフォルト | 用途 |
 |---|---|---|
-| `ACCESS_GATED_PATTERNS` | `*-staging.ippoan.org,*-dev.ippoan.org` | Access 済み host |
+| `CLOUDFLARE_ACCOUNT_ID` | なし (必須) | Access の app の一覧を引く account |
+| `ACCESS_GATED_PATTERNS` | `*-staging.ippoan.org,*-dev.ippoan.org` | Access 済み host (一覧を取れなかったときだけ使う) |
 | `ACCESS_CANDIDATE_PATTERNS` | `*staging*,*dev*,*test*,*internal*,*admin*,*preview*` | 要対応候補 |
 | `ACCESS_PUBLIC_PATTERNS` | `*.ippoan.org,*.mtamaramu.com,*.m-tama-ramu.workers.dev` | 公開本番 |
 
-> 注: gated 判定は **config (host パターン) ベース**で、live な CF Access API は
-> 叩かない (worker token は Security Events Read scope のみ)。config に無い既 gated
-> host は candidate/public に誤分類され得る = あくまでトリアージのヒント。
+> 注: gated 判定は通知のたびに **CF Access の app の一覧** (API) で決める。token に
+> `Access: Apps and Policies Read` が要る。`*` は 1 段分だけ効き、path だけの app は
+> 数えない。一覧を取れなかった回は `ACCESS_GATED_PATTERNS` で分類し、通知にその旨を書く。
 
 ## 通知ノイズの抑制 (件数閾値)
 

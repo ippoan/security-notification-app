@@ -9,7 +9,7 @@ Slack に通知する単一 Cloudflare Worker (`ippoan/security-notification-app
 
 - **single-env 運用**: `wrangler.jsonc` は root config 1 個のみ。PR run も tag push も同じ root config に `wrangler deploy` する。
 - **email は上位 20 件で truncate される** (`events.slice(0, 20)`)。全件確認には SKILL.md の「通知メールのトリアージ手順」を使う。
-- **`ACCESS_GATED_PATTERNS` は CF Access に自動追従しない**。新しい CF Access app を host に張ったら `wrangler.jsonc` の `ACCESS_GATED_PATTERNS` を同じ turn で更新する。
+- **CF Access 済みの判定は API の一覧で決める** (token に `Access: Apps and Policies Read`)。`ACCESS_GATED_PATTERNS` は一覧を取れなかったときの代わりで、app を足しても更新しなくてよい。
 - **秘密 (`CLOUDFLARE_API_TOKEN`) は CF Secrets Store binding**。`wrangler secret put` は使わない (secrets-inventory の drift 検知対象から外れるため)。
 
 ## ビルド / テスト
