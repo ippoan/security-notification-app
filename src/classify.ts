@@ -276,7 +276,7 @@ export function settledSections({ verified, closed }: ProtectSummary): Array<{ t
 	].filter((s) => s.lines.length > 0);
 }
 
-/** email/Slack の件名末尾に付ける「要対応 N host」。0 件なら空文字。 */
+/** email の件名の件数の前に付ける「要対応 N host」。0 件なら空文字。 */
 export function classificationSubjectSuffix({ hosts }: ProtectSummary): string {
 	return hosts.length > 0 ? ` ⚠️要対応 ${hosts.length} host` : '';
 }

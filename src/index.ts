@@ -760,7 +760,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const summary = this.classify(stats);
 		const protect = hostsToProtect(summary, stats.auth);
 		const totals = totalText(stats.total, hosting.total, geo.total);
-		const subject = `[CF Security] ${totals}${classificationSubjectSuffix(protect)}${verdictSubjectSuffix(stats.verdicts)}`;
+		const subject = `[CF Security]${classificationSubjectSuffix(protect)}${verdictSubjectSuffix(stats.verdicts)} ${totals}`;
 
 		const geoHtml = geo.total > 0
 			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
