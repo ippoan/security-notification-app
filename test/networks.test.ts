@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import {
-	summarizeNetworks, parsePassed, passedQuery, renderNetworksHtml, renderPassedHtml, summarizePassed, NETWORKS_FALLBACK_NOTE,
+	BLOCKED_ASNS, summarizeNetworks, parsePassed, passedQuery, renderNetworksHtml, renderPassedHtml, summarizePassed, NETWORKS_FALLBACK_NOTE,
 	type NetworkRow, type PassedRow,
 } from '../src/networks';
 import { testEnv, setupTestEnvironment, createTestEndpoint } from './helpers/test-helpers';
@@ -17,8 +17,8 @@ const aggregate = (asn: number, org: string, country: string, value: number, hos
 		{ key: '$metadata.trigger', value: trigger },
 	],
 });
-const passed = (asn: number, name: string, country: string, count: number, host: string, status: number, trigger = ''): PassedRow =>
-	({ asn, name, country, count, host, status, trigger });
+const passed = (asn: number, name: string, country: string, count: number, host: string, status: number, trigger = '', agent = ''): PassedRow =>
+	({ asn, name, country, count, host, status, trigger, agent });
 const telemetry = (...aggregates: unknown[]) => ({ success: true, result: { calculations: [{ aggregates }] } });
 const escape = (s: string) => s.replace(/</g, '&lt;');
 
@@ -29,10 +29,10 @@ describe('networks', () => {
 			[row(48090, 'TECHOFF', 'NL', 100), row(64500, 'NewHost', 'NL', 1), row(0, '', 'US', 7), row(64501, 'Small', 'US', 1)],
 		);
 		expect(s.map((n) => [n.asn, n.countries.join(), n.passed, n.blocked, n.note])).toEqual([
-			[64500, 'NL', 20, 1, ''],
+			[64500, 'NL', 20, 1, 'まだ止めていない'],
 			[396982, 'US,FI', 9, 0, '共用クラウド (網ごとは不可)'],
 			[48090, 'NL', 0, 100, '網ごと遮断中'],
-			[64501, 'US', 0, 1, ''],
+			[64501, 'US', 0, 1, 'まだ止めていない'],
 		]);
 	});
 
@@ -42,6 +42,19 @@ describe('networks', () => {
 		expect(html).toContain('&lt;b>x');
 		expect(html).toContain('ほか 2 業者');
 		expect(html).not.toContain(NETWORKS_FALLBACK_NOTE);
+	});
+
+	it('lists blocked networks in their own table even when nothing of theirs passed', () => {
+		const many = Array.from({ length: 16 }, (_, i) => row(64500 + i, `n${i}`, 'US', 20 - i));
+		const html = renderNetworksHtml(summarizeNetworks(many, [row(197170, 'TechTies', 'NL', 5), row(48090, 'TECHOFF', 'NL', 9)]), true, escape);
+		const [open, blocked] = html.split('🚫 網ごと遮断中の業者');
+		expect(open).not.toContain('TECHOFF');
+		expect(open).toContain('まだ止めていない</td>');
+		expect(blocked).toContain('(13 網)');
+		expect(blocked.indexOf('TECHOFF')).toBeLessThan(blocked.indexOf('TechTies'));
+		expect(blocked).toContain('アクセスの無かった遮断中の網: AS216014');
+		const all = renderNetworksHtml(summarizeNetworks([], Array.from(BLOCKED_ASNS, (asn) => row(asn, 'x', 'NL', 1))), true, escape);
+		expect(all).not.toContain('アクセスの無かった');
 	});
 
 	it('shows "-" and the note when the Worker logs are unavailable', () => {
@@ -60,7 +73,7 @@ describe('networks', () => {
 		expect(q.timeframe).toEqual({ from: 1000, to: 2000 });
 		expect(JSON.stringify(q.parameters.groupBys)).not.toContain('$metadata.trigger');
 		const p = passedQuery(new Date(1000), new Date(2000), true) as any;
-		expect(p.parameters.groupBys.at(-1).value).toBe('$metadata.trigger');
+		expect(p.parameters.groupBys.slice(-2).map((g: any) => g.value)).toEqual(['$metadata.trigger', '$workers.event.request.headers.user-agent']);
 		expect(p.parameters.filters).toHaveLength(4);
 	});
 
@@ -72,7 +85,7 @@ describe('networks', () => {
 				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200), passed(396982, 'Anthropic, PBC', 'US', 1, 'b', 200),
 			],
 			[
-				passed(2, 'X', 'NL', 1, 'b', 200, 'GET /<x>'), passed(2, 'X', 'NL', 3, 'b', 200, 'GET /y'), passed(2, 'X', 'DE', 1, 'b', 200, 'GET /y'),
+				passed(2, 'X', 'NL', 1, 'b', 200, 'GET /<x>', 'Mozilla/5.0 (X11)'), passed(2, 'X', 'NL', 3, 'b', 200, 'GET /y', 'GitHub-Hookshot/61a'), passed(2, 'X', 'DE', 1, 'b', 200, 'GET /y', 'GitHub-Hookshot/62b'),
 				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200, 'POST /mcp'),
 			],
 		);
@@ -82,9 +95,11 @@ describe('networks', () => {
 			['a', 'Y', 0, 0, 1, 0, 0],
 		]);
 		expect(s.rows[0].okPaths).toEqual([{ path: 'GET /y', count: 4 }, { path: 'GET /<x>', count: 1 }]);
+		expect(s.rows[0].agents).toEqual([{ name: 'GitHub-Hookshot', count: 4 }, { name: 'ブラウザ', count: 1 }]);
 		expect(s.own).toEqual([{ name: 'Claude', count: 6 }]);
 		const html = renderPassedHtml(s, escape);
 		expect(html).toContain('GET /y (4), GET /&lt;x> (1)');
+		expect(html).toContain('<td>GitHub-Hookshot, ブラウザ</td>');
 		expect(html).toContain('Google (US, FI)');
 		expect(html).toContain('Claude 6 件');
 		expect(html).not.toContain('ほか');

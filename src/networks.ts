@@ -54,7 +54,7 @@ export function summarizeNetworks(passed: NetworkRow[] | null, blocked: NetworkR
 		if (row.country === HOME_COUNTRY || !row.asn) return;
 		let n = byAsn.get(row.asn);
 		if (!n) {
-			const note = BLOCKED_ASNS.has(row.asn) ? '網ごと遮断中' : SHARED_CLOUD_ASNS.has(row.asn) ? '共用クラウド (網ごとは不可)' : '';
+			const note = BLOCKED_ASNS.has(row.asn) ? '網ごと遮断中' : SHARED_CLOUD_ASNS.has(row.asn) ? '共用クラウド (網ごとは不可)' : 'まだ止めていない';
 			n = { asn: row.asn, name: row.name, countries: [], passed: passed ? 0 : null, blocked: 0, note };
 			byAsn.set(row.asn, n);
 		}
@@ -73,6 +73,8 @@ export interface PassedRow extends NetworkRow {
 	status: number;
 	/** 「GET /path」。paths のクエリのときだけ入る。 */
 	trigger: string;
+	/** User-Agent。paths のクエリのときだけ入る。 */
+	agent: string;
 }
 
 const PASSED_ROWS_LIMIT = 2000;
@@ -105,7 +107,7 @@ export function passedQuery(start: Date, end: Date, paths: boolean): unknown {
 			groupBys: [{ type: 'number', value: '$workers.event.request.cf.asn' }, str('asOrganization'), str('country'),
 				{ type: 'string', value: '$workers.event.request.headers.host' },
 				{ type: 'number', value: '$workers.event.response.status' },
-				...(paths ? [{ type: 'string', value: '$metadata.trigger' }] : [])],
+				...(paths ? [{ type: 'string', value: '$metadata.trigger' }, { type: 'string', value: '$workers.event.request.headers.user-agent' }] : [])],
 			orderBy: { value: 'n', order: 'desc' },
 			limit: PASSED_ROWS_LIMIT,
 		},
@@ -130,25 +132,36 @@ export function parsePassed(body: unknown): PassedRow[] {
 			host: String(get('$workers.event.request.headers.host')),
 			status: Number(get('$workers.event.response.status')),
 			trigger: String(get('$metadata.trigger')),
+			agent: String(get('$workers.event.request.headers.user-agent')),
 			count: a.value,
 		};
 	});
 }
 
-/** email の表。escape は呼び出し側の escapeHtml を注入。 */
+/**
+ * email の表。網ごと遮断中の業者は「すり抜け」が 0 で並べ替えると埋もれるので、表を分ける。
+ * escape は呼び出し側の escapeHtml を注入。
+ */
 export function renderNetworksHtml(networks: NetworkSummary[], passedAvailable: boolean, escape: (s: string) => string): string {
-	const cell = (v: string, right = false) => `<td${right ? ' style="text-align:right"' : ''}>${escape(v)}</td>`;
-	const rows = networks.slice(0, NETWORKS_LIMIT).map((n) =>
-		`<tr>${cell(n.name)}${cell(String(n.asn))}${cell(n.countries.join(', '))}${cell(n.passed === null ? '-' : String(n.passed), true)}${cell(String(n.blocked), true)}${cell(n.note)}</tr>`,
-	).join('');
-	const rest = networks.length > NETWORKS_LIMIT ? `<p>ほか ${networks.length - NETWORKS_LIMIT} 業者</p>` : '';
-	return `<h3>接続元の業者別 (国内を除く)</h3>
-<p>「すり抜け」は WAF を通って Worker が 404 を返した件数です。備考が空で「すり抜け」の多い業者が、次に網ごと止める候補です。</p>
+	const cell = (v: string | number) => `<td${typeof v === 'number' ? ' style="text-align:right"' : ''}>${escape(String(v))}</td>`;
+	const table = (heads: string[], rows: Array<Array<string | number>>) => `<table border="1" cellpadding="4" style="border-collapse: collapse;">
+<tr>${heads.map((h) => `<th>${h}</th>`).join('')}</tr>
+${rows.map((row) => `<tr>${row.map(cell).join('')}</tr>`).join('')}
+</table>`;
+	const isBlocked = (n: NetworkSummary) => BLOCKED_ASNS.has(n.asn);
+	const open = networks.filter((n) => !isBlocked(n));
+	const blocked = networks.filter(isBlocked).sort((a, b) => b.blocked - a.blocked);
+	const quiet = Array.from(BLOCKED_ASNS).filter((asn) => !blocked.some((n) => n.asn === asn));
+
+	const rest = open.length > NETWORKS_LIMIT ? `<p>ほか ${open.length - NETWORKS_LIMIT} 業者</p>` : '';
+	const quietNote = quiet.length > 0 ? `<p>今回アクセスの無かった遮断中の網: ${quiet.map((asn) => `AS${asn}`).join(', ')}</p>` : '';
+	return `<h3>まだ網ごと止めていない業者 (国内を除く)</h3>
+<p>「すり抜け」は WAF を通って Worker が 404 を返した件数、「遮断」はパスなど別のルールで止めた件数です。「まだ止めていない」で「すり抜け」の多い業者が、次に網ごと止める候補です。</p>
 ${passedAvailable ? '' : `<p>${NETWORKS_FALLBACK_NOTE}</p>`}
-<table border="1" cellpadding="4" style="border-collapse: collapse;">
-<tr><th>業者</th><th>AS番号</th><th>国</th><th>すり抜け</th><th>遮断</th><th>備考</th></tr>
-${rows}
-</table>${rest}`;
+${table(['業者', 'AS番号', '国', 'すり抜け', '遮断', '状態'], open.slice(0, NETWORKS_LIMIT).map((n) => [n.name, String(n.asn), n.countries.join(', '), n.passed ?? '-', n.blocked, n.note]))}${rest}
+<h3>🚫 網ごと遮断中の業者 (${BLOCKED_ASNS.size} 網)</h3>
+${table(['業者', 'AS番号', '国', 'すり抜け', '遮断'], blocked.map((n) => [n.name, String(n.asn), n.countries.join(', '), n.passed ?? '-', n.blocked]))}
+${quietNote}`;
 }
 
 export const NETWORKS_FALLBACK_NOTE = '※ Worker のログを取れなかったため、「すり抜け」は出せていません (token に Observability の読み取り権限が要ります)。';
@@ -182,12 +195,21 @@ export interface PassedResponse {
 	other: number;
 	/** 成功したパス (多い順、全件)。 */
 	okPaths: Array<{ path: string; count: number }>;
+	/** 成功した分の User-Agent (短くした名前、多い順)。自己申告なので、身元の証明にはならない。 */
+	agents: Array<{ name: string; count: number }>;
 }
 
 export interface PassedSummary {
 	/** 成功 → 件数の多い順。 */
 	rows: PassedResponse[];
 	own: Array<{ name: string; count: number }>;
+}
+
+/** User-Agent を表に載せる長さにする (「GitHub-Hookshot/61a610f」→「GitHub-Hookshot」)。 */
+function agentName(agent: string): string {
+	if (!agent) return '名乗り無し';
+	if (/^Mozilla\//.test(agent)) return 'ブラウザ';
+	return agent.split(/[\/\s]/)[0].slice(0, 30);
 }
 
 function responseKind(status: number): 'ok' | 'redirected' | 'denied' | 'notFound' | 'other' {
@@ -210,7 +232,7 @@ export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): Pass
 		}
 		let p = byKey.get(keyOf(r));
 		if (!p) {
-			p = { host: r.host, name: r.name, countries: [], ok: 0, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: [] };
+			p = { host: r.host, name: r.name, countries: [], ok: 0, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: [], agents: [] };
 			byKey.set(keyOf(r), p);
 		}
 		p[responseKind(r.status)] += r.count;
@@ -222,10 +244,17 @@ export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): Pass
 		const known = p.okPaths.find((o) => o.path === r.trigger);
 		if (known) known.count += r.count;
 		else p.okPaths.push({ path: r.trigger, count: r.count });
+		const name = agentName(r.agent);
+		const agent = p.agents.find((a) => a.name === name);
+		if (agent) agent.count += r.count;
+		else p.agents.push({ name, count: r.count });
 	}
 	const total = (p: PassedResponse) => p.ok + p.redirected + p.denied + p.notFound + p.other;
 	const rows = Array.from(byKey.values()).sort((a, b) => b.ok - a.ok || total(b) - total(a));
-	for (const p of rows) p.okPaths.sort((a, b) => b.count - a.count);
+	for (const p of rows) {
+		p.okPaths.sort((a, b) => b.count - a.count);
+		p.agents.sort((a, b) => b.count - a.count);
+	}
 	return { rows, own: Array.from(own, ([name, count]) => ({ name, count })) };
 }
 
@@ -240,7 +269,7 @@ export function renderPassedHtml(summary: PassedSummary | null, escape: (s: stri
 		return shown.join(', ');
 	};
 	const rows = summary.rows.slice(0, RESPONSES_LIMIT).map((p) =>
-		`<tr>${[p.host, `${p.name} (${p.countries.join(', ')})`, p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p)].map(cell).join('')}</tr>`,
+		`<tr>${[p.host, `${p.name} (${p.countries.join(', ')})`, p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p), p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ')].map(cell).join('')}</tr>`,
 	).join('');
 	const rest = summary.rows.length > RESPONSES_LIMIT ? `<p>ほか ${summary.rows.length - RESPONSES_LIMIT} 組</p>` : '';
 	const own = summary.own.length > 0
@@ -248,8 +277,9 @@ export function renderPassedHtml(summary: PassedSummary | null, escape: (s: stri
 		: '';
 	return `${title}
 <p>WAF で止まらず Worker まで届いた分です。「成功」は中身を返した件数なので、見覚えのないパスが無いかを見ます。ログ保存が off の Worker の分は出ません。</p>
+<p>Microsoft・Amazon には、自分たちの GitHub の通信 (webhook・GitHub Actions) が含まれます。「名乗り」は相手の自己申告 (User-Agent) で、GitHub-Hookshot = GitHub の webhook、ippoan-auth-check = 認証テストです。</p>
 <table border="1" cellpadding="4" style="border-collapse: collapse;">
-<tr><th>host</th><th>業者 (国)</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th></tr>
+<tr><th>host</th><th>業者 (国)</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th><th>名乗り</th></tr>
 ${rows}
 </table>${rest}${own}`;
 }

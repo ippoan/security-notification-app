@@ -9,7 +9,7 @@ const config: AuthChecksConfig = {
 };
 const passed = (...paths: string[]): PassedSummary => ({
 	own: [],
-	rows: [{ host: 'bus-staging:8443', name: 'X', countries: ['US'], ok: 1, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: paths.map((path) => ({ path, count: 1 })) }],
+	rows: [{ host: 'bus-staging:8443', name: 'X', countries: ['US'], ok: 1, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: paths.map((path) => ({ path, count: 1 })), agents: [] }],
 });
 const FOUND = { Status: 0, Answer: [{ data: '192.0.2.1' }] };
 /** 一覧の取得には config を、名前の問い合わせには dns を、口には respond の status を返す。 */
