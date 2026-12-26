@@ -1,6 +1,8 @@
 // 接続元の業者 (AS) 別の件数。WAF をすり抜けて Worker に届いた 404 と、WAF で遮断した分を並べ、
 // 次に網ごと止める相手を通知から選べるようにする。
 
+import type { PassedVerdicts } from './verdicts';
+
 /**
  * WAF ルール「Block scanner hosting networks」で網ごと止めている AS。
  * 表に印を付けるためだけの写しなので、WAF 側を変えたらここも合わせる。
@@ -312,43 +314,77 @@ export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[], testR
 	};
 }
 
-/** email の表。escape は呼び出し側の escapeHtml を注入。 */
-export function renderPassedHtml(summary: PassedSummary | null, escape: (s: string) => string): string {
-	const title = '<h2>🚪 WAF を通ったあとの応答 (国外から)</h2>';
-	if (!summary) return `${title}\n<p>${NETWORKS_FALLBACK_NOTE}</p>`;
+type Row = PassedResponse & { reasons?: string[] };
+
+/** email の部品。escape は呼び出し側の escapeHtml を注入。 */
+function passedParts(escape: (s: string) => string) {
 	const cell = (v: string | number) => `<td${typeof v === 'number' ? ' style="text-align:right"' : ''}>${escape(String(v))}</td>`;
-	const paths = (p: PassedResponse) => {
-		const shown = p.okPaths.slice(0, PATHS_PER_ROW).map((o) => `${o.path} (${o.count})`);
-		if (p.okPaths.length > PATHS_PER_ROW) shown.push(`ほか ${p.okPaths.length - PATHS_PER_ROW} 種類`);
+	const paths = (p: Row, limit: number) => {
+		const shown = p.okPaths.slice(0, limit).map((o) => `${o.path} (${o.count})`);
+		if (p.okPaths.length > limit) shown.push(`ほか ${p.okPaths.length - limit} 種類`);
 		return shown.join(', ');
 	};
-	const agents = (p: PassedResponse) => p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ');
-	const table = (list: PassedResponse[], who: string, whoOf: (p: PassedResponse) => string, extra?: string) => {
-		// 中身を返した相手は 1 件でも必ず載せ、1 件も返していない相手だけをまとめる
-		const answered = list.filter((p) => p.ok > 0);
-		const refused = list.filter((p) => p.ok === 0);
-		const sum = (key: 'redirected' | 'denied' | 'notFound' | 'other') => refused.reduce((n, p) => n + p[key], 0);
-		const rows = answered.slice(0, RESPONSES_LIMIT).map((p) => {
-			const cells = [p.host, whoOf(p), p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p)];
-			return `<tr>${(extra ? [...cells, agents(p)] : cells).map(cell).join('')}</tr>`;
-		}).join('');
-		const rest = (answered.length > RESPONSES_LIMIT ? `<p>⚠️ 成功のある相手がほかに ${answered.length - RESPONSES_LIMIT} 組あります (載せきれない分)</p>` : '')
-			+ (refused.length > 0 ? `<p>このほか、中身を 1 件も返していない相手が ${refused.length} 組: 無し (404) ${sum('notFound')} 件、認証で拒否 ${sum('denied')} 件、転送 ${sum('redirected')} 件、その他 ${sum('other')} 件</p>` : '');
-		return `<table border="1" cellpadding="4" style="border-collapse: collapse;">
-<tr><th>host</th><th>${who}</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th>${extra ? `<th>${extra}</th>` : ''}</tr>
-${rows}
-</table>${rest}`;
+	const agents = (p: Row) => p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ');
+	const vendor = (p: Row) => `${p.name} (${p.countries.join(', ')})`;
+	const table = (heads: string[], list: Row[], cells: (p: Row) => Array<string | number>) => `<table border="1" cellpadding="4" style="border-collapse: collapse;">
+<tr>${heads.map((h) => `<th>${h}</th>`).join('')}</tr>
+${list.slice(0, RESPONSES_LIMIT).map((p) => `<tr>${cells(p).map(cell).join('')}</tr>`).join('')}
+</table>${list.length > RESPONSES_LIMIT ? `<p>⚠️ ほかに ${list.length - RESPONSES_LIMIT} 組あります (載せきれない分)</p>` : ''}`;
+	/** 中身を 1 件も返していない相手は、行にせず合計だけ書く。 */
+	const refused = (list: Row[]) => {
+		const none = list.filter((p) => p.ok === 0);
+		const sum = (key: 'redirected' | 'denied' | 'notFound' | 'other') => none.reduce((n, p) => n + p[key], 0);
+		return none.length > 0
+			? `<p>このほか、中身を 1 件も返していない相手が ${none.length} 組: 無し (404) ${sum('notFound')} 件、認証で拒否 ${sum('denied')} 件、転送 ${sum('redirected')} 件、その他 ${sum('other')} 件</p>`
+			: '';
 	};
+	return { paths, agents, vendor, table, refused };
+}
+
+const PASSED_TITLE = '🚪 WAF を通って中身を返した応答 (国外から)';
+
+/**
+ * メールの上に出す、確認が要る応答だけの欄。問題なしの分は件数だけ書き、表は下 (renderSettledPassedHtml) に出す。
+ * verdicts が無い (口の一覧を取れなかった) ときは、判定せずに全部をここに出す。
+ */
+export function renderPassedHtml(summary: PassedSummary | null, verdicts: PassedVerdicts | undefined, escape: (s: string) => string): string {
+	const title = `<h2>${PASSED_TITLE}</h2>`;
+	if (!summary) return `${title}\n<p>${NETWORKS_FALLBACK_NOTE}</p>`;
+	const { paths, agents, vendor, table } = passedParts(escape);
+	const heads = ['host', '業者 (国)', '成功', '成功した口', '名乗り'];
+	const cells = (p: Row) => [p.host, vendor(p), p.ok, paths(p, 10), agents(p)];
+	if (!verdicts) {
+		return `${title}
+<p>⚠️ 口の一覧を取れなかったため、問題の有無を判定していません。</p>
+${table(heads, summary.rows.filter((p) => p.ok > 0), cells)}`;
+	}
+	const settled = verdicts.settled.reduce((n, p) => n + p.ok, 0);
+	const settledNote = `問題なしと判定した成功は ${settled} 件です (表はメールの下の方)。`;
+	return verdicts.attention.length === 0
+		? `${title}
+<p>✅ <b>問題なし。</b>確認が要る応答はありません。${settledNote}</p>`
+		: `${title}
+<p>🔴 <b>確認が要る応答が ${verdicts.attention.length} 組あります。</b>鍵が要る口としても、誰でも使ってよい口としても登録の無い口が、中身を返しています。${settledNote}</p>
+${table(heads, verdicts.attention, cells)}`;
+}
+
+/** メールの下に出す、問題なしの応答と、自分たちの通信の表。 */
+export function renderSettledPassedHtml(summary: PassedSummary, verdicts: PassedVerdicts | undefined, escape: (s: string) => string): string {
+	const { paths, agents, vendor, table, refused } = passedParts(escape);
 	const own = summary.own.length > 0
 		? `<p>表から除いた自分のサービス: ${escape(summary.own.map((o) => `${o.name} ${o.count} 件`).join(', '))}</p>`
 		: '';
+	const settled = verdicts && verdicts.settled.length > 0
+		? `<h2>✅ 問題なしの応答 (国外から)</h2>
+<p>対応は要りません。「正しい鍵を持つ相手」は、鍵なし・偽の鍵を断ることを確かめてある口の成功です。</p>
+${table(['host', '業者 (国)', '成功', '理由', '成功した口', '名乗り'], verdicts.settled, (p) => [p.host, vendor(p), p.ok, p.reasons!.join('、'), paths(p, PATHS_PER_ROW), agents(p)])}`
+		: '';
 	const tests = summary.tests.length > 0
 		? `<h3>🏠 自分たちの通信 (GitHub・テスト・ログイン)</h3>
-<p>目印を名乗った分です: GitHub-Hookshot = GitHub の webhook、ippoan-ci = CI の報告と画面テスト、ippoan-auth-check = 認証テスト (「認証で拒否」になるのが正常)、ippoan-verify = Claude の画面確認、cloudflare-access = CF Access のログイン、auth-client = 自分たちの Worker どうし。名乗りは自己申告なので、見覚えのないパスの成功があれば疑ってください。</p>
-${table(summary.tests, '名乗り', agents)}`
+<p>目印を名乗った分です: GitHub-Hookshot = GitHub の webhook、ippoan-ci = CI の報告と画面テスト、ippoan-auth-check = 認証テスト (「認証で拒否」になるのが正常)、ippoan-verify = Claude の画面確認、cloudflare-access = CF Access のログイン、auth-client = 自分たちの Worker どうし。名乗りは自己申告なので、確認が要る口の成功は、名乗っていても上の表に出します。</p>
+${table(['host', '名乗り', '成功', '認証で拒否', '成功した口'], summary.tests, (p) => [p.host, agents(p), p.ok, p.denied, paths(p, PATHS_PER_ROW)])}`
 		: '';
-	return `${title}
-<p>WAF で止まらず Worker まで届いた分です。「成功」は中身を返した件数なので、見覚えのないパスが無いかを見ます。「名乗り」は相手の自己申告 (User-Agent) です。ログ保存が off の Worker の分は出ません。</p>
-${table(summary.rows, '業者 (国)', (p) => `${p.name} (${p.countries.join(', ')})`, '名乗り')}${own}
+	return `${settled}
+${refused(summary.rows)}${own}
 ${tests}`;
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import {
-	BLOCKED_ASNS, summarizeNetworks, parsePassed, passedQuery, renderNetworksHtml, renderPassedHtml, summarizePassed, NETWORKS_FALLBACK_NOTE,
+	BLOCKED_ASNS, summarizeNetworks, parsePassed, passedQuery, renderNetworksHtml, renderPassedHtml, renderSettledPassedHtml, summarizePassed, NETWORKS_FALLBACK_NOTE,
 	type NetworkRow, type PassedRow,
 } from '../src/networks';
 import { testEnv, setupTestEnvironment, createTestEndpoint } from './helpers/test-helpers';
@@ -99,14 +99,14 @@ describe('networks', () => {
 		expect(s.rows[0].okPaths).toEqual([{ path: 'GET /y', count: 4 }, { path: 'GET /<x>', count: 1 }]);
 		expect(s.rows[0].agents).toEqual([{ name: 'GitHub-Hookshot', count: 4 }, { name: '自動ブラウザ', count: 1 }]);
 		expect(s.own).toEqual([{ name: 'Claude', count: 6 }]);
-		const html = renderPassedHtml(s, escape);
+		const html = renderPassedHtml(s, undefined, escape) + renderSettledPassedHtml(s, undefined, escape);
 		expect(html).toContain('GET /y (4), GET /&lt;x> (1)');
 		expect(html).toContain('<td>GitHub-Hookshot, 自動ブラウザ</td>');
 		// 1 件も成功の無い相手は、行にせず合計だけ書く
 		expect(html).not.toContain('Google (US, FI)');
 		expect(html).toContain('中身を 1 件も返していない相手が 2 組: 無し (404) 9 件、認証で拒否 2 件、転送 2 件、その他 0 件');
 		expect(html).toContain('Claude 6 件');
-		expect(html).not.toContain('⚠️');
+		expect(html).not.toContain('載せきれない分');
 	});
 
 	it('names agents for the table', () => {
@@ -134,22 +134,22 @@ describe('networks', () => {
 			['ci', 8, 0, 'GitHub-Hookshot', [{ path: 'POST /webhooks', count: 8 }]],
 			['auth', 0, 4, 'ippoan-auth-check', []],
 		]);
-		const [main, tests] = renderPassedHtml(s, escape).split('🏠 自分たちの通信');
+		const [main, tests] = [renderPassedHtml(s, undefined, escape), renderSettledPassedHtml(s, undefined, escape).split('🏠 自分たちの通信')[1]];
 		expect(main).toContain('GET /admin (2)');
 		expect(main).not.toContain('POST /webhooks');
 		expect(tests).toContain('POST /webhooks (8)');
-		expect(renderPassedHtml(summarizePassed([], []), escape)).not.toContain('🏠');
+		expect(renderSettledPassedHtml(summarizePassed([], []), undefined, escape)).not.toContain('🏠');
 	});
 
 	it('caps the response rows and paths, and says so when logs are unavailable', () => {
 		const rows = Array.from({ length: 101 }, (_, i) => passed(i + 1, `n${i}`, 'US', 1, 'a', 200));
-		const paths = Array.from({ length: 5 }, (_, i) => passed(1, 'n0', 'US', 1, 'a', 200, `GET /${i}`));
-		const html = renderPassedHtml(summarizePassed(rows, paths), escape);
-		expect(html).toContain('成功のある相手がほかに 1 組');
+		const paths = Array.from({ length: 12 }, (_, i) => passed(1, 'n0', 'US', 1, 'a', 200, `GET /${i}`));
+		const html = renderPassedHtml(summarizePassed(rows, paths), undefined, escape);
+		expect(html).toContain('ほかに 1 組あります (載せきれない分)');
 		expect(html).not.toContain('1 件も返していない');
 		expect(html).toContain('ほか 2 種類');
 		expect(html).not.toContain('自分のサービス');
-		expect(renderPassedHtml(null, escape)).toContain(NETWORKS_FALLBACK_NOTE);
+		expect(renderPassedHtml(null, undefined, escape)).toContain(NETWORKS_FALLBACK_NOTE);
 	});
 });
 
