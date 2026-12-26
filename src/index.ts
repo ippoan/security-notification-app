@@ -6,6 +6,7 @@ import {
 	classificationSubjectSuffix,
 	renderClassificationHtml,
 	renderProtectLines,
+	hostsToProtect,
 	renderClassificationMrkdwn,
 	isGeoBlock,
 	summarizeGeo,
@@ -24,6 +25,7 @@ import {
 	type AccessApp,
 	type AccessRule,
 } from "./classify";
+import { runAuthChecks, type HostAuth } from "./auth-checks";
 import {
 	parsePassed,
 	passedQuery,
@@ -106,6 +108,8 @@ interface EventStats {
 	passedNetworks?: NetworkRow[] | null;
 	/** WAF を通ったあと Worker が何を返したか。null = 取れなかった、無し = 取りに行かない経路。 */
 	passed?: PassedSummary | null;
+	/** CF Access の無い host の認証を確かめた結果。無し = 確かめていない経路。 */
+	auth?: Map<string, HostAuth>;
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
 	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
@@ -207,6 +211,7 @@ export class NotificationManager extends DurableObject<Env> {
 				const passed = await this.fetchPassed(oneDayAgo, now);
 				stats.passed = passed && passed.summary;
 				stats.passedNetworks = passed && passed.notFound;
+				stats.auth = await runAuthChecks(stats.passed);
 				const summary = this.classify(stats);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
@@ -220,6 +225,7 @@ export class NotificationManager extends DurableObject<Env> {
 					rules: summarizeRules(stats.ruleRows),
 					networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []).slice(0, 30),
 					passed: stats.passed?.rows.slice(0, 50) ?? null,
+					auth: Object.fromEntries(stats.auth),
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -642,7 +648,7 @@ export class NotificationManager extends DurableObject<Env> {
 				type: 'section',
 				text: {
 					type: 'mrkdwn',
-					text: `*🛡 守るか決める host:*\n${renderProtectLines(summary).map((l) => `• ${l}`).join('\n')}`.slice(0, 3000)
+					text: `*🛡 守るか決める host:*\n${renderProtectLines(hostsToProtect(summary, stats.auth)).map((l) => `• ${l}`).join('\n')}`.slice(0, 3000)
 				}
 			},
 			{
@@ -726,7 +732,8 @@ export class NotificationManager extends DurableObject<Env> {
 		const hosting = summarizeGeo(stats.hosting.total, stats.hosting.rows);
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
-		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
+		const protect = hostsToProtect(summary, stats.auth);
+		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(protect)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
 
 		const geoHtml = geo.total > 0
 			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
@@ -755,7 +762,7 @@ ${renderEventTable(hostingEvents, hosting.total)}`
 		const html = `<!DOCTYPE html>
 <html><body style="font-family: sans-serif;">
 <h2>🛡 守るか決める host</h2>
-<ul>${renderProtectLines(summary).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+<ul>${renderProtectLines(protect).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
 ${stats.passed === undefined ? '' : renderPassedHtml(stats.passed, escapeHtml)}
 <h2>🚨 ${stats.total} Cloudflare Security Events</h2>

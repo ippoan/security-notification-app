@@ -7,6 +7,8 @@
 // 「gated (= 既に CF Access 済み)」は CF Access の app の一覧 (`accessRulesFromApps`)
 // で決める。一覧を取れなかったときだけ config の gated パターン (手書き) に倒す。
 
+import type { HostAuth } from './auth-checks';
+
 export type AccessCategory = 'access-candidate' | 'unknown' | 'gated' | 'public';
 
 /** CF Access の app 1 つが host 全体に掛けている設定。 */
@@ -212,9 +214,20 @@ const ACTIONABLE_REASON: Partial<Record<AccessCategory, string>> = {
 	unknown: '公開してよい host の一覧に無く、CF Access の設定も無い',
 };
 
-/** CF Access を掛けるか決める必要がある host。ポート違いは 1 つにまとめる。 */
-export function hostsToProtect(summary: ClassifiedSummary): Array<{ host: string; count: number; reason: string }> {
-	return summary.buckets.flatMap((b) => {
+export interface ProtectSummary {
+	/** 守るか決める必要がある host。 */
+	hosts: Array<{ host: string; count: number; reason: string }>;
+	/** Access は無いが、自前の認証が効いていることを今回確かめた host と、その口。 */
+	verified: Array<{ host: string; triggers: string[] }>;
+}
+
+/**
+ * CF Access を掛けるか決める必要がある host。ポート違いは 1 つにまとめる。
+ * 外すのは、登録した口がすべて 401 で断り、ほかの口が成功を返していない host だけ (auth-checks.ts)。
+ */
+export function hostsToProtect(summary: ClassifiedSummary, auth: ReadonlyMap<string, HostAuth> = new Map()): ProtectSummary {
+	const verified: ProtectSummary['verified'] = [];
+	const hosts = summary.buckets.flatMap((b) => {
 		const reason = ACTIONABLE_REASON[b.category];
 		if (!reason) return [];
 		const m = new Map<string, number>();
@@ -222,21 +235,30 @@ export function hostsToProtect(summary: ClassifiedSummary): Array<{ host: string
 			const host = h.host.replace(/:\d+$/, '');
 			m.set(host, (m.get(host) ?? 0) + h.count);
 		}
-		return Array.from(m, ([host, count]) => ({ host, count, reason }));
+		return Array.from(m).flatMap(([host, count]) => {
+			const a = auth.get(host);
+			if (!a) return [{ host, count, reason: `${reason}。自前の認証があるかは未確認` }];
+			if (a.failed.length > 0) return [{ host, count, reason: `🔴 認証で断るはずの口が 401 を返さない: ${a.failed.join(', ')}` }];
+			if (a.unchecked.length > 0) return [{ host, count, reason: `認証を確かめていない成功がある: ${a.unchecked.slice(0, 5).join(', ')}` }];
+			verified.push({ host, triggers: a.verified });
+			return [];
+		});
 	});
+	return { hosts, verified };
 }
 
 /** 通知の先頭に置く「守るか決める host」。1 host 1 行、無ければその旨 1 行。 */
-export function renderProtectLines(summary: ClassifiedSummary): string[] {
-	const hosts = hostsToProtect(summary);
-	if (hosts.length === 0) return ['なし (攻撃を受けた host は、CF Access 済みか公開用です)'];
-	return hosts.map((h) => `${h.host} — ${h.reason} (今回の ${h.count} 件は遮断済み)`);
+export function renderProtectLines({ hosts, verified }: ProtectSummary): string[] {
+	const lines = hosts.length === 0
+		? ['なし']
+		: hosts.map((h) => `${h.host} — ${h.reason} (WAF で遮断した分は ${h.count} 件)`);
+	for (const v of verified) lines.push(`✅ ${v.host} — 対応不要。CF Access は無いが、鍵なし・偽の鍵を 401 で断ることを今回確認 (${v.triggers.join(', ')})`);
+	return lines;
 }
 
 /** email/Slack の件名末尾に付ける「要対応 N host」。0 件なら空文字。 */
-export function classificationSubjectSuffix(summary: ClassifiedSummary): string {
-	const n = hostsToProtect(summary).length;
-	return n > 0 ? ` ⚠️要対応 ${n} host` : '';
+export function classificationSubjectSuffix({ hosts }: ProtectSummary): string {
+	return hosts.length > 0 ? ` ⚠️要対応 ${hosts.length} host` : '';
 }
 
 /** プレーンテキスト行 (各 bucket 1 行)。 */
