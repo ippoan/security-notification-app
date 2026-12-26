@@ -6,6 +6,7 @@ import {
 	parseMinEvents,
 	summarize,
 	summarizeCounts,
+	totalText,
 	classificationSubjectSuffix,
 	renderProtectLines,
 	hostsToProtect,
@@ -248,5 +249,15 @@ describe('summarizeCounts', () => {
 		const byCat = Object.fromEntries(s.buckets.map((b) => [b.category, b]));
 		expect(byCat['public'].hosts).toEqual([{ host: 'alc.ippoan.org', count: 5 }]);
 		expect(byCat['unknown'].count).toBe(4);
+	});
+});
+
+describe('totalText', () => {
+	it('総数を先に出し、内訳を足すと総数になる', () => {
+		expect(totalText(15508, 5174, 977)).toBe('遮断 15508 件 (探られるパスなど 9357 / 業者の網 5174 / 海外 977)');
+	});
+	it('別枠が無ければ総数だけ、0 件の内訳は出さない', () => {
+		expect(totalText(6, 0, 0)).toBe('遮断 6 件');
+		expect(totalText(3, 0, 3)).toBe('遮断 3 件 (海外 3)');
 	});
 });

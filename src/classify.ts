@@ -345,14 +345,17 @@ export function summarizeGeo(total: number, rows: GeoRow[]): GeoSummary {
 	return { total, countries: tally('country'), hosts: tally('host') };
 }
 
-/** 件名末尾に付ける「海外拒否 N」。0 件なら空文字。 */
-export function geoSubjectSuffix(geo: GeoSummary): string {
-	return geo.total > 0 ? ` 🌏海外拒否 ${geo.total}` : '';
-}
-
-/** 件名末尾に付ける「業者の網 N」。0 件なら空文字。 */
-export function hostingSubjectSuffix(hosting: GeoSummary): string {
-	return hosting.total > 0 ? ` 🕸業者の網 ${hosting.total}` : '';
+/** 「遮断 総数 件 (内訳)」。件名・本文・Slack の見出しで共用する。内訳を足すと総数になる。別枠が無ければ内訳は省く。 */
+export function totalText(total: number, hosting: number, geo: number): string {
+	const parts = [
+		['探られるパスなど', total - hosting - geo],
+		['業者の網', hosting],
+		['海外', geo],
+	] as const;
+	const detail = hosting + geo > 0
+		? ` (${parts.filter(([, n]) => n > 0).map(([label, n]) => `${label} ${n}`).join(' / ')})`
+		: '';
+	return `遮断 ${total} 件${detail}`;
 }
 
 /** 国別・host 別の 2 行。 */

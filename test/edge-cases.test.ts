@@ -240,8 +240,8 @@ describe('Edge Cases and Error Handling', () => {
 			// Check that the batch message was sent successfully
 			const callArgs = (global.fetch as any).mock.calls[0];
 			const body = JSON.parse(callArgs[1].body);
-			expect(body.text).toContain('1 Security Events Detected');
-			expect(body.blocks[0].text.text).toContain('1 Security Events Detected');
+			expect(body.text).toContain('遮断 1 件');
+			expect(body.blocks[0].text.text).toContain('遮断 1 件');
 		});
 	});
 
@@ -284,7 +284,7 @@ describe('Edge Cases and Error Handling', () => {
 			// Check that the message includes "and 2 more events"
 			const callArgs = (global.fetch as any).mock.calls[0];
 			const body = JSON.parse(callArgs[1].body);
-			expect(body.text).toContain('7 Security Events Detected');
+			expect(body.text).toContain('遮断 7 件');
 			
 			// Find the context block with "more events" text
 			const contextBlock = body.blocks.find((block: any) => 

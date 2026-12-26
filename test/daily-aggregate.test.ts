@@ -71,7 +71,7 @@ describe('daily totals come from the aggregate query', () => {
 		expect(wh.events.map((e: any) => e.id)).toEqual(['newer', 'older']);
 
 		const sl = calls.find((c) => c.url === 'https://hook.example/slack')!.body;
-		expect(sl.text).toContain('6 Security Events');
+		expect(sl.text).toBe('🚨 遮断 6 件');
 		expect(JSON.stringify(sl.blocks)).toContain('BLOCK: 5, JSCHALLENGE: 1');
 		expect(JSON.stringify(sl.blocks)).toContain('and 4 more events');
 	});
@@ -109,7 +109,7 @@ describe('daily totals come from the aggregate query', () => {
 					{ clientRequestHTTPHost: 'leave.ippoan.org', clientCountryName: 'US', sampleInterval: 2 },
 					{ clientRequestHTTPHost: 'trouble.ippoan.org', clientCountryName: 'DE' },
 				],
-				count_block: [{ count: 1 }],
+				count_block: [{ count: 4 }],
 				count_geo: [{ count: 3 }],
 			}] } },
 		});
@@ -119,10 +119,12 @@ describe('daily totals come from the aggregate query', () => {
 		const query = calls.find((c) => c.url.includes('api.cloudflare.com'))!.body.query;
 		expect(query).toContain('AND: [{ description_notlike: "Block non-JP%" }, { description_notlike: "Block scanner hosting networks%" }]');
 		expect(query).toContain('description_like: "Block non-JP%"');
+		// 総数の集計は別枠を除かない
+		expect(query).toMatch(/count_block: [^{]*\{[^}]*action: "block" \}/);
 
 		const wh = calls.find((c) => c.url === 'https://hook.example/gwh')!.body;
-		expect(wh.count).toBe(1);
-		expect(wh.byAction).toEqual({ block: 1 });
+		expect(wh.count).toBe(4);
+		expect(wh.byAction).toEqual({ block: 4 });
 		expect(wh.geoBlocked).toEqual({
 			total: 3,
 			countries: [{ name: 'US', count: 2 }, { name: 'DE', count: 1 }],
@@ -130,7 +132,7 @@ describe('daily totals come from the aggregate query', () => {
 		});
 
 		const sl = calls.find((c) => c.url === 'https://hook.example/gsl')!.body;
-		expect(sl.text).toBe('🚨 1 Security Events Detected 🌏海外拒否 3');
+		expect(sl.text).toBe('🚨 遮断 4 件 (探られるパスなど 1 / 海外 3)');
 		const blocks = JSON.stringify(sl.blocks);
 		expect(blocks).toContain('国別: US (2), DE (1)');
 		// 海外拒否の明細は、ほかのイベントの明細に混ぜない
@@ -148,7 +150,7 @@ describe('daily totals come from the aggregate query', () => {
 				hostingEvents: [{ ...detail('net', '2026-12-14T20:10:00Z', 'stash.mtamaramu.com'), description: hostingRule }],
 				hostRows: [{ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 1 }],
 				hostingRows: [{ clientRequestHTTPHost: 'stash.mtamaramu.com', clientCountryName: 'NL', description: hostingRule, sampleInterval: 4 }],
-				count_block: [{ count: 1 }],
+				count_block: [{ count: 5 }],
 				count_hosting: [{ count: 4 }],
 			}] } },
 		});
@@ -159,7 +161,7 @@ describe('daily totals come from the aggregate query', () => {
 		expect(query).toContain('description_like: "Block scanner hosting networks%"');
 
 		const wh = calls.find((c) => c.url === 'https://hook.example/hwh')!.body;
-		expect(wh.count).toBe(1);
+		expect(wh.count).toBe(5);
 		expect(wh.classification.categories.flatMap((c: any) => c.hosts)).toEqual([{ host: 'alc.ippoan.org', count: 1 }]);
 		expect(wh.hostingBlocked).toEqual({
 			total: 4,
@@ -169,7 +171,7 @@ describe('daily totals come from the aggregate query', () => {
 		expect(wh.rules.own[0].count).toBe(4);
 
 		const sl = calls.find((c) => c.url === 'https://hook.example/hsl')!.body;
-		expect(sl.text).toBe('🚨 1 Security Events Detected 🕸業者の網 4');
+		expect(sl.text).toBe('🚨 遮断 5 件 (探られるパスなど 1 / 業者の網 4)');
 		const blocks = JSON.stringify(sl.blocks);
 		expect(blocks).toContain('スキャン業者の網ごと遮断');
 		// 明細は、ほかのイベントの明細に混ぜない
@@ -244,7 +246,7 @@ describe('daily totals come from the aggregate query', () => {
 			method: 'GET', host: 'leave.ippoan.org', uri: '/', userAgent: '', ruleId: 'r', ruleName: 'Block non-JP access',
 		}]);
 		const wh = calls.find((c) => c.url === 'https://hook.example/gwo')!.body;
-		expect(wh.count).toBe(0);
+		expect(wh.count).toBe(1);
 		expect(wh.geoBlocked.total).toBe(1);
 	});
 });
