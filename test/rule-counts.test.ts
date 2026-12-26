@@ -47,17 +47,18 @@ describe('rule counts in the daily report', () => {
 			return new Response(JSON.stringify({ data: { viewer: { zones: [
 				{
 					firewallEventsAdaptive: [{ rayName: 'r1', datetime: '2026-12-25T00:00:00Z', action: 'block' }],
-					hostRows: [row(NETWORKS, 10), row(undefined, 1)],
+					hostRows: [row(undefined, 1)],
+					hostingRows: [row(NETWORKS, 10)],
 					geoRows: [row('Block non-JP access to human-facing sites', 7)],
 				},
-				{ hostRows: [row(NETWORKS, 5)] },
+				{ hostingRows: [row(NETWORKS, 5)] },
 			] } } }), { status: 200 });
 		});
 
 		await stub.checkAndNotifySecurityEvents(true);
 
 		const query = calls.find((c) => c.url.includes('graphql'))!.body.query as string;
-		expect(query).toMatch(/hostRows:[^}]*}[^}]*\n\s+\) \{[^}]*description/);
+		expect(query).toMatch(/hostRows:[^)]*\) \{[^}]*description/);
 		const wh = calls.find((c) => c.url.endsWith('/rwh'))!.body;
 		expect(wh.rules.own.map((r: any) => r.count)).toEqual([15, 0, 7, 0]);
 		expect(wh.rules.others).toEqual([{ name: 'Unknown', count: 1 }]);

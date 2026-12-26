@@ -5,12 +5,16 @@ import {
 	summarizeCounts,
 	classificationSubjectSuffix,
 	renderClassificationHtml,
+	renderProtectLines,
 	renderClassificationMrkdwn,
 	isGeoBlock,
 	summarizeGeo,
 	geoSubjectSuffix,
 	renderGeoLines,
 	GEO_RULE_PREFIX,
+	isHostingBlock,
+	hostingSubjectSuffix,
+	HOSTING_RULE_PREFIX,
 	summarizeRules,
 	renderRuleLines,
 	accessRulesFromApps,
@@ -21,11 +25,14 @@ import {
 	type AccessRule,
 } from "./classify";
 import {
-	parsePassedNetworks,
-	passedNetworksQuery,
+	parsePassed,
+	passedQuery,
 	renderNetworksHtml,
+	renderPassedHtml,
 	summarizeNetworks,
+	summarizePassed,
 	type NetworkRow,
+	type PassedSummary,
 } from "./networks";
 
 // CF Secrets Store binding (`secrets_store_secrets`) is exposed in production
@@ -89,12 +96,16 @@ interface EventStats {
 	hostCounts: Array<{ host: string; count: number }>;
 	/** 海外からのアクセスを拒否した分。total / byAction / hostCounts には含まない。 */
 	geo: { total: number; rows: GeoRow[] };
-	/** 遮断ルール別の件数の元になる行 (海外拒否も含む)。 */
+	/** スキャン業者の網ごと遮断した分。geo と同じく total / byAction / hostCounts には含まない。 */
+	hosting: { total: number; rows: GeoRow[] };
+	/** 遮断ルール別の件数の元になる行 (別枠の分も含む)。 */
 	ruleRows: Array<{ rule: string; count: number }>;
 	/** WAF で遮断した分の接続元 (AS・国別)。 */
 	blockedNetworks?: NetworkRow[];
 	/** Worker まで届いて 404 になった分の接続元。null = 取れなかった、無し = 取りに行かない経路。 */
 	passedNetworks?: NetworkRow[] | null;
+	/** WAF を通ったあと Worker が何を返したか。null = 取れなかった、無し = 取りに行かない経路。 */
+	passed?: PassedSummary | null;
 	/** host 行が上限で切れた zone があり、分類の合計が total より小さい可能性がある。 */
 	hostRowsTruncated: boolean;
 	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
@@ -105,7 +116,11 @@ const ACCESS_FALLBACK_NOTE = '※ CF Access の一覧を取れなかったため
 
 /** 明細だけから stats を作る (テスト送信など、集計を取らない経路用)。 */
 function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
-	const { events, geoEvents } = splitGeo(allEvents);
+	const { events, geoEvents, hostingEvents } = splitEvents(allEvents);
+	const separate = (list: SecurityEvent[]) => ({
+		total: list.length,
+		rows: list.map((e) => ({ host: e.host, country: e.country, count: 1 })),
+	});
 	const byAction: Record<string, number> = {};
 	for (const e of events) byAction[e.action] = (byAction[e.action] ?? 0) + 1;
 	const times = allEvents.map((e) => e.timestamp).sort();
@@ -115,20 +130,19 @@ function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
 		total: events.length,
 		byAction,
 		hostCounts: events.map((e) => ({ host: e.host, count: 1 })),
-		geo: {
-			total: geoEvents.length,
-			rows: geoEvents.map((e) => ({ host: e.host, country: e.country, count: 1 })),
-		},
+		geo: separate(geoEvents),
+		hosting: separate(hostingEvents),
 		ruleRows: allEvents.map((e) => ({ rule: e.ruleName, count: 1 })),
 		hostRowsTruncated: false,
 	};
 }
 
-/** 明細を「海外拒否以外」と「海外拒否」に分ける (順序は保つ)。 */
-function splitGeo(all: SecurityEvent[]): { events: SecurityEvent[]; geoEvents: SecurityEvent[] } {
+/** 明細を別枠 (海外拒否・スキャン業者の網) とそれ以外に分ける (順序は保つ)。 */
+function splitEvents(all: SecurityEvent[]): { events: SecurityEvent[]; geoEvents: SecurityEvent[]; hostingEvents: SecurityEvent[] } {
 	return {
-		events: all.filter((e) => !isGeoBlock(e.ruleName)),
+		events: all.filter((e) => !isGeoBlock(e.ruleName) && !isHostingBlock(e.ruleName)),
 		geoEvents: all.filter((e) => isGeoBlock(e.ruleName)),
+		hostingEvents: all.filter((e) => isHostingBlock(e.ruleName)),
 	};
 }
 
@@ -190,7 +204,9 @@ export class NotificationManager extends DurableObject<Env> {
 			// Send all unprocessed events in a single batch
 			if (unprocessedEvents.length > 0) {
 				stats.access = await this.fetchAccessRules();
-				stats.passedNetworks = await this.fetchPassedNetworks(oneDayAgo, now);
+				const passed = await this.fetchPassed(oneDayAgo, now);
+				stats.passed = passed && passed.summary;
+				stats.passedNetworks = passed && passed.notFound;
 				const summary = this.classify(stats);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
@@ -200,8 +216,10 @@ export class NotificationManager extends DurableObject<Env> {
 					total: stats.total,
 					byAction: stats.byAction,
 					geoBlocked: stats.geo.total,
+					hostingBlocked: stats.hosting.total,
 					rules: summarizeRules(stats.ruleRows),
 					networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []).slice(0, 30),
+					passed: stats.passed?.rows.slice(0, 50) ?? null,
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -276,24 +294,30 @@ export class NotificationManager extends DurableObject<Env> {
 	}
 
 	/**
-	 * Worker が 404 を返した分の接続元を Workers Observability から取る
+	 * WAF を通って Worker に届いた分の応答と接続元を Workers Observability から取る。
+	 * notFound は業者別の表の「すり抜け」(404) に使う
 	 * (Free プランの zone の HTTP 集計には AS の項目が無い)。
 	 * token に Observability の読み取りが要る。取れなくても通知は止めない (null)。
 	 */
-	private async fetchPassedNetworks(startTime: Date, endTime: Date): Promise<NetworkRow[] | null> {
+	private async fetchPassed(startTime: Date, endTime: Date): Promise<{ summary: PassedSummary; notFound: NetworkRow[] } | null> {
 		try {
 			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
-			const response = await fetch(
-				`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/observability/telemetry/query`,
-				{
-					method: 'POST',
-					headers: { 'Authorization': `Bearer ${await readApiToken(this.env)}`, 'Content-Type': 'application/json' },
-					body: JSON.stringify(passedNetworksQuery(startTime, endTime)),
-					signal: AbortSignal.timeout(30000),
-				},
-			);
-			if (!response.ok) throw new Error(`Observability API error: ${response.status}`);
-			return parsePassedNetworks(await response.json());
+			const apiToken = await readApiToken(this.env);
+			const run = async (paths: boolean) => {
+				const response = await fetch(
+					`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/observability/telemetry/query`,
+					{
+						method: 'POST',
+						headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+						body: JSON.stringify(passedQuery(startTime, endTime, paths)),
+						signal: AbortSignal.timeout(30000),
+					},
+				);
+				if (!response.ok) throw new Error(`Observability API error: ${response.status}`);
+				return parsePassed(await response.json());
+			};
+			const [rows, okPathRows] = await Promise.all([run(false), run(true)]);
+			return { summary: summarizePassed(rows, okPathRows), notFound: rows.filter((r) => r.status === 404) };
 		} catch (error) {
 			console.error('Failed to fetch networks from Workers Observability:', error);
 			return null;
@@ -311,10 +335,11 @@ export class NotificationManager extends DurableObject<Env> {
 		const range = `datetime_geq: "${startTime.toISOString()}"
 							datetime_leq: "${endTime.toISOString()}"`;
 		const actionsLiteral = JSON.stringify(ACTIONS);
-		// 海外拒否は件数が多くなり得るので、明細・集計とも別 alias で取る
+		// 別枠 (海外拒否・スキャン業者の網) は件数が多くなり得るので、明細・集計とも別 alias で取る
 		// (同じ limit を分け合うと、ほかの攻撃の明細が押し出される)。
 		const geoLike = `description_like: "${GEO_RULE_PREFIX}%"`;
-		const notGeo = `description_notlike: "${GEO_RULE_PREFIX}%"`;
+		const hostingLike = `description_like: "${HOSTING_RULE_PREFIX}%"`;
+		const notSeparate = `AND: [{ description_notlike: "${GEO_RULE_PREFIX}%" }, { description_notlike: "${HOSTING_RULE_PREFIX}%" }]`;
 		const detailFields = `
 						rayName
 						datetime
@@ -327,9 +352,16 @@ export class NotificationManager extends DurableObject<Env> {
 						userAgent
 						ruleId
 						description`;
+		const rowFields = `
+						clientRequestHTTPHost
+						clientCountryName
+						description
+						clientAsn
+						clientASNDescription
+						sampleInterval`;
 		const actionCounts = ACTIONS.map((a) => `
 					count_${a}: firewallEventsAdaptiveByTimeGroups(
-						filter: { ${range} action: "${a}" ${notGeo} }
+						filter: { ${range} action: "${a}" ${notSeparate} }
 						limit: 1
 					) { count }`).join('');
 
@@ -337,7 +369,7 @@ export class NotificationManager extends DurableObject<Env> {
 			viewer {
 				zones(filter: { zoneTag_in: ${zoneTagsLiteral} }) {
 					firewallEventsAdaptive(
-						filter: { ${range} action_in: ${actionsLiteral} ${notGeo} }
+						filter: { ${range} action_in: ${actionsLiteral} ${notSeparate} }
 						limit: ${DETAIL_LIMIT_PER_ZONE}
 						orderBy: [datetime_DESC]
 					) {${detailFields}
@@ -348,30 +380,33 @@ export class NotificationManager extends DurableObject<Env> {
 						orderBy: [datetime_DESC]
 					) {${detailFields}
 					}
+					hostingEvents: firewallEventsAdaptive(
+						filter: { ${range} action_in: ${actionsLiteral} ${hostingLike} }
+						limit: ${DETAIL_LIMIT_PER_ZONE}
+						orderBy: [datetime_DESC]
+					) {${detailFields}
+					}
 					hostRows: firewallEventsAdaptive(
-						filter: { ${range} action_in: ${actionsLiteral} ${notGeo} }
+						filter: { ${range} action_in: ${actionsLiteral} ${notSeparate} }
 						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
-					) {
-						clientRequestHTTPHost
-						clientCountryName
-						description
-						clientAsn
-						clientASNDescription
-						sampleInterval
+					) {${rowFields}
 					}
 					geoRows: firewallEventsAdaptive(
 						filter: { ${range} action_in: ${actionsLiteral} ${geoLike} }
 						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
-					) {
-						clientRequestHTTPHost
-						clientCountryName
-						description
-						clientAsn
-						clientASNDescription
-						sampleInterval
+					) {${rowFields}
+					}
+					hostingRows: firewallEventsAdaptive(
+						filter: { ${range} action_in: ${actionsLiteral} ${hostingLike} }
+						limit: ${HOST_ROWS_LIMIT_PER_ZONE}
+					) {${rowFields}
 					}
 					count_geo: firewallEventsAdaptiveByTimeGroups(
 						filter: { ${range} action_in: ${actionsLiteral} ${geoLike} }
+						limit: 1
+					) { count }
+					count_hosting: firewallEventsAdaptiveByTimeGroups(
+						filter: { ${range} action_in: ${actionsLiteral} ${hostingLike} }
 						limit: 1
 					) { count }${actionCounts}
 				}
@@ -402,6 +437,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const byAction: Record<string, number> = {};
 		const hostTotals = new Map<string, number>();
 		const geo: EventStats['geo'] = { total: 0, rows: [] };
+		const hosting: EventStats['hosting'] = { total: 0, rows: [] };
 		const ruleTotals = new Map<string, number>();
 		const blockedNetworks: NetworkRow[] = [];
 		let hostRowsTruncated = false;
@@ -412,8 +448,10 @@ export class NotificationManager extends DurableObject<Env> {
 			}
 			const rows: any[] = zone.hostRows ?? [];
 			const geoRows: any[] = zone.geoRows ?? [];
+			const hostingRows: any[] = zone.hostingRows ?? [];
 			geo.total += zone.count_geo?.[0]?.count ?? 0;
-			for (const r of [...rows, ...geoRows]) {
+			hosting.total += zone.count_hosting?.[0]?.count ?? 0;
+			for (const r of [...rows, ...geoRows, ...hostingRows]) {
 				const rule = r.description || 'Unknown';
 				ruleTotals.set(rule, (ruleTotals.get(rule) ?? 0) + (r.sampleInterval || 1));
 				blockedNetworks.push({
@@ -423,10 +461,10 @@ export class NotificationManager extends DurableObject<Env> {
 					count: r.sampleInterval || 1,
 				});
 			}
-			for (const r of geoRows) {
-				geo.rows.push({ host: r.clientRequestHTTPHost, country: r.clientCountryName, count: r.sampleInterval || 1 });
-			}
-			if (Math.max(rows.length, geoRows.length) >= HOST_ROWS_LIMIT_PER_ZONE) hostRowsTruncated = true;
+			const toSeparateRow = (r: any): GeoRow => ({ host: r.clientRequestHTTPHost, country: r.clientCountryName, count: r.sampleInterval || 1 });
+			geo.rows.push(...geoRows.map(toSeparateRow));
+			hosting.rows.push(...hostingRows.map(toSeparateRow));
+			if (Math.max(rows.length, geoRows.length, hostingRows.length) >= HOST_ROWS_LIMIT_PER_ZONE) hostRowsTruncated = true;
 			for (const r of rows) {
 				const host = r.clientRequestHTTPHost;
 				hostTotals.set(host, (hostTotals.get(host) ?? 0) + (r.sampleInterval || 1));
@@ -439,13 +477,14 @@ export class NotificationManager extends DurableObject<Env> {
 			byAction,
 			hostCounts: Array.from(hostTotals, ([host, count]) => ({ host, count })),
 			geo,
+			hosting,
 			ruleRows: Array.from(ruleTotals, ([rule, count]) => ({ rule, count })),
 			blockedNetworks,
 			hostRowsTruncated,
 		};
 
 		const events: SecurityEvent[] = zones
-			.flatMap((zone: any) => [...(zone.firewallEventsAdaptive ?? []), ...(zone.geoEvents ?? [])])
+			.flatMap((zone: any) => [...(zone.firewallEventsAdaptive ?? []), ...(zone.geoEvents ?? []), ...(zone.hostingEvents ?? [])])
 			.map((event: any) => ({
 				id: event.rayName,
 				timestamp: event.datetime,
@@ -556,8 +595,10 @@ export class NotificationManager extends DurableObject<Env> {
 				count: stats.total,
 				byAction: stats.byAction,
 				geoBlocked: summarizeGeo(stats.geo.total, stats.geo.rows),
+				hostingBlocked: summarizeGeo(stats.hosting.total, stats.hosting.rows),
 				rules: summarizeRules(stats.ruleRows),
 				networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []),
+				passed: stats.passed ?? null,
 				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
@@ -575,9 +616,10 @@ export class NotificationManager extends DurableObject<Env> {
 	}
 
 	private async sendSlackBatch(url: string, allEvents: SecurityEvent[], stats: EventStats): Promise<void> {
-		const { events } = splitGeo(allEvents);
+		const { events } = splitEvents(allEvents);
 		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
-		const headline = `🚨 ${stats.total} Security Events Detected${geoSubjectSuffix(geo)}`;
+		const hosting = summarizeGeo(stats.hosting.total, stats.hosting.rows);
+		const headline = `🚨 ${stats.total} Security Events Detected${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
 
@@ -600,6 +642,13 @@ export class NotificationManager extends DurableObject<Env> {
 				type: 'section',
 				text: {
 					type: 'mrkdwn',
+					text: `*🛡 守るか決める host:*\n${renderProtectLines(summary).map((l) => `• ${l}`).join('\n')}`.slice(0, 3000)
+				}
+			},
+			{
+				type: 'section',
+				text: {
+					type: 'mrkdwn',
 					text: `*CF Access 分類:*\n${renderClassificationMrkdwn(summary)}${stats.access === null ? `\n${ACCESS_FALLBACK_NOTE}` : ''}`
 				}
 			},
@@ -611,12 +660,13 @@ export class NotificationManager extends DurableObject<Env> {
 				}
 			}
 		];
-		if (geo.total > 0) {
+		for (const [title, part] of [['🌏 海外からのアクセス拒否', geo], ['🕸 スキャン業者の網ごと遮断', hosting]] as const) {
+			if (part.total === 0) continue;
 			blocks.push({
 				type: 'section',
 				text: {
 					type: 'mrkdwn',
-					text: `*🌏 海外からのアクセス拒否:*\n${renderGeoLines(geo).map((l) => `• ${l}`).join('\n')}`
+					text: `*${title}:*\n${renderGeoLines(part).map((l) => `• ${l}`).join('\n')}`.slice(0, 3000)
 				}
 			});
 		}
@@ -671,17 +721,24 @@ export class NotificationManager extends DurableObject<Env> {
 	}
 
 	private async sendEmailBatch(allEvents: SecurityEvent[], stats: EventStats): Promise<void> {
-		const { events, geoEvents } = splitGeo(allEvents);
+		const { events, geoEvents, hostingEvents } = splitEvents(allEvents);
 		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
+		const hosting = summarizeGeo(stats.hosting.total, stats.hosting.rows);
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
-		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}${geoSubjectSuffix(geo)}`;
+		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(summary)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
 
 		const geoHtml = geo.total > 0
 			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
 <p>国外からの閲覧を止めるルールで拒否した分です。上の件数には含みません。</p>
 <ul>${renderGeoLines(geo).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${renderEventTable(geoEvents, geo.total)}`
+			: '';
+		const hostingHtml = hosting.total > 0
+			? `<h2>🕸 スキャン業者の網ごと遮断: ${hosting.total} 件</h2>
+<p>偵察の多い業者を網ごと止めるルールで遮断した分です。上の件数には含みません。</p>
+<ul>${renderGeoLines(hosting).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+${renderEventTable(hostingEvents, hosting.total)}`
 			: '';
 		const truncatedNote = stats.hostRowsTruncated
 			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類とルール別の合計は全件より少ない可能性があります。</p>`
@@ -697,18 +754,22 @@ ${renderEventTable(geoEvents, geo.total)}`
 
 		const html = `<!DOCTYPE html>
 <html><body style="font-family: sans-serif;">
+<h2>🛡 守るか決める host</h2>
+<ul>${renderProtectLines(summary).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
+${stats.passed === undefined ? '' : renderPassedHtml(stats.passed, escapeHtml)}
 <h2>🚨 ${stats.total} Cloudflare Security Events</h2>
 <p><b>Summary:</b> ${escapeHtml(summaryText)}</p>
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
-${renderClassificationHtml(summary, escapeHtml)}
-${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
 <h3>遮断ルール別の件数</h3>
 <ul>${renderRuleLines(summarizeRules(stats.ruleRows)).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
-<p>海外拒否も含みます。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
+<p>別枠の分 (海外拒否・スキャン業者の網) も含みます。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
 ${networksHtml}
 ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}
+${hostingHtml}
+${renderClassificationHtml(summary, escapeHtml)}
 </body></html>`;
 
 		const { EmailMessage } = await import("cloudflare:email");

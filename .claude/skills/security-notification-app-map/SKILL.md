@@ -63,6 +63,9 @@ Slack endpoint へ通知する単一 Worker。
 - **CF Analytics propagation lag**: firewall events が `firewallEventsAdaptive` に乗るまで 30-90 秒。手動 trigger 直後に attack→trigger しても捕捉できないことがあるので、cron 待ちのほうが確実。
 - **Workers Observability log のキー**: `$metadata.service = security-notification-app` + `$metadata.message includes "security_events_detected"` で過去 attack を query 可能。`messageTemplate` は CF が自動 PII redact (`<IP4>` / `<DOMAIN>` / `<DATETIME>`)、生 IP/host が要るときは `message` を見る。
 - **海外拒否は別枠**: WAF ルール「Block non-JP …」で止めた分は、件名・件数・分類・明細から外し「🌏 海外からのアクセス拒否」にまとめる。見分けは説明文の先頭 (`classify.ts` の `GEO_RULE_PREFIX`)。WAF 側の説明文を変えるとこの仕分けが外れる。
+- **先頭は「🛡 守るか決める host」** (`hostsToProtect`): ⚠️要検討 と ❓不明 の host だけを理由付きで出し、件名の「要対応 N host」も host 数。Access 済み・公開の内訳は末尾の「参考」。
+- **WAF を通ったあとの応答** (`summarizePassed`): 国外から Worker に届いた分を host × 業者で、成功・転送・認証で拒否・404 に分ける。成功したパスは別クエリ (404 まで入れると種類が多く上限に届く)。Claude / GitHub (`OWN_SERVICES`、業者名で判定 — Claude は Google と同じ AS 番号で記録される) は件数だけ。
+- **スキャン業者の網も別枠**: WAF ルール「Block scanner hosting networks …」の分は、海外拒否と同じ仕組みで「🕸 スキャン業者の網ごと遮断」にまとめる (`HOSTING_RULE_PREFIX`)。ルール別の件数と業者別の表には含む。
 - **遮断ルール別の件数**: 自分で入れた WAF ルールは `classify.ts` の `OWN_RULES` (説明文の先頭) で見分け、0 件でも必ず出す。WAF のルールを足す・説明文を変えるときはここも直す (外れると「Cloudflare の標準ルール」側に入る)。WAF は最初に当たったルールだけを記録するので、後ろの順のルールは少なめに出る。
 - **接続元の業者別** (`src/networks.ts`): 遮断分は `firewallEventsAdaptive` の `clientAsn`、すり抜けて Worker が 404 を返した分は Workers Observability API から取る (Free プランの `httpRequestsAdaptiveGroups` は AS の項目が使えない = `authz` エラー)。後者は token に Observability の読み取りが要り、無いと `-` と注記になる。網ごと止める WAF ルールの AS を変えたら `BLOCKED_ASNS` も合わせる。ログ保存が off の Worker の分は出ない。
 - **email 本文は上位 20 件で truncate される** (`src/index.ts` の `events.slice(0, 20)` + `... and N more events`)。154 件検出のうち特定 host の全件 (例: 9件+9件) を見たい時、email 本文だけでは足りない。下の「通知メールのトリアージ手順」を使う。

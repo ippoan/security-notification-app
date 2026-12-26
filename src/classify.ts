@@ -206,9 +206,37 @@ function hostsLine(bucket: CategoryBucket): string {
 	return bucket.hosts.map((h) => `${h.host} (${h.count})`).join(', ');
 }
 
-/** email/Slack の件名末尾に付ける「要対応 N」。0 件なら空文字。 */
+// 「守るか決める host」に載せる理由。
+const ACTIONABLE_REASON: Partial<Record<AccessCategory, string>> = {
+	'access-candidate': '名前が開発・社内向けなのに、CF Access の設定が無い',
+	unknown: '公開してよい host の一覧に無く、CF Access の設定も無い',
+};
+
+/** CF Access を掛けるか決める必要がある host。ポート違いは 1 つにまとめる。 */
+export function hostsToProtect(summary: ClassifiedSummary): Array<{ host: string; count: number; reason: string }> {
+	return summary.buckets.flatMap((b) => {
+		const reason = ACTIONABLE_REASON[b.category];
+		if (!reason) return [];
+		const m = new Map<string, number>();
+		for (const h of b.hosts) {
+			const host = h.host.replace(/:\d+$/, '');
+			m.set(host, (m.get(host) ?? 0) + h.count);
+		}
+		return Array.from(m, ([host, count]) => ({ host, count, reason }));
+	});
+}
+
+/** 通知の先頭に置く「守るか決める host」。1 host 1 行、無ければその旨 1 行。 */
+export function renderProtectLines(summary: ClassifiedSummary): string[] {
+	const hosts = hostsToProtect(summary);
+	if (hosts.length === 0) return ['なし (攻撃を受けた host は、CF Access 済みか公開用です)'];
+	return hosts.map((h) => `${h.host} — ${h.reason} (今回の ${h.count} 件は遮断済み)`);
+}
+
+/** email/Slack の件名末尾に付ける「要対応 N host」。0 件なら空文字。 */
 export function classificationSubjectSuffix(summary: ClassifiedSummary): string {
-	return summary.actionableCount > 0 ? ` ⚠️要対応 ${summary.actionableCount}` : '';
+	const n = hostsToProtect(summary).length;
+	return n > 0 ? ` ⚠️要対応 ${n} host` : '';
 }
 
 /** プレーンテキスト行 (各 bucket 1 行)。 */
@@ -226,7 +254,7 @@ export function renderClassificationHtml(summary: ClassifiedSummary, escape: (s:
 	const items = summary.buckets
 		.map((b) => `<li>${escape(CATEGORY_LABEL[b.category])}: <b>${b.count}</b> — ${escape(hostsLine(b))}</li>`)
 		.join('');
-	return `<h3>CF Access 観点の分類</h3><ul>${items}</ul>`;
+	return `<h3>参考: 攻撃を受けた host の内訳</h3><ul>${items}</ul>`;
 }
 
 // --- 海外からのアクセス拒否 (WAF カスタムルール) ---
@@ -242,6 +270,17 @@ export function isGeoBlock(ruleName: string): boolean {
 	return ruleName.startsWith(GEO_RULE_PREFIX);
 }
 
+/**
+ * スキャン業者の網を丸ごと止める WAF ルールの説明文の先頭。止める相手を決めて入れた
+ * ルールで件数が多いので、海外拒否と同じく通知では別枠にする。
+ */
+export const HOSTING_RULE_PREFIX = 'Block scanner hosting networks';
+
+export function isHostingBlock(ruleName: string): boolean {
+	return ruleName.startsWith(HOSTING_RULE_PREFIX);
+}
+
+/** 別枠 (海外拒否・スキャン業者の網) の集計の元になる行。 */
 export interface GeoRow {
 	host: string;
 	country: string;
@@ -254,7 +293,7 @@ export interface GeoSummary {
 	hosts: Array<{ name: string; count: number }>;
 }
 
-/** 海外拒否を国別・host 別 (多い順) にまとめる。total は集計クエリの値を渡す。 */
+/** 別枠の分を国別・host 別 (多い順) にまとめる。total は集計クエリの値を渡す。 */
 export function summarizeGeo(total: number, rows: GeoRow[]): GeoSummary {
 	const tally = (key: 'country' | 'host') => {
 		const m = new Map<string, number>();
@@ -267,6 +306,11 @@ export function summarizeGeo(total: number, rows: GeoRow[]): GeoSummary {
 /** 件名末尾に付ける「海外拒否 N」。0 件なら空文字。 */
 export function geoSubjectSuffix(geo: GeoSummary): string {
 	return geo.total > 0 ? ` 🌏海外拒否 ${geo.total}` : '';
+}
+
+/** 件名末尾に付ける「業者の網 N」。0 件なら空文字。 */
+export function hostingSubjectSuffix(hosting: GeoSummary): string {
+	return hosting.total > 0 ? ` 🕸業者の網 ${hosting.total}` : '';
 }
 
 /** 国別・host 別の 2 行。 */
@@ -283,7 +327,7 @@ export function renderGeoLines(geo: GeoSummary): string[] {
  * WAF 側で説明文を変える・ルールを足すときは、ここも合わせる。
  */
 export const OWN_RULES: ReadonlyArray<{ prefix: string; label: string }> = [
-	{ prefix: 'Block scanner hosting networks', label: 'スキャン業者の網' },
+	{ prefix: HOSTING_RULE_PREFIX, label: 'スキャン業者の網' },
 	{ prefix: 'Block scanner paths', label: '探られるパス (.env/.git など)' },
 	{ prefix: GEO_RULE_PREFIX, label: '海外からの閲覧' },
 	{ prefix: 'Block ports other than', label: '80/443 以外のポート' },

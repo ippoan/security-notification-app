@@ -117,7 +117,7 @@ describe('daily totals come from the aggregate query', () => {
 		await stub.checkAndNotifySecurityEvents(true);
 
 		const query = calls.find((c) => c.url.includes('api.cloudflare.com'))!.body.query;
-		expect(query).toContain('description_notlike: "Block non-JP%"');
+		expect(query).toContain('AND: [{ description_notlike: "Block non-JP%" }, { description_notlike: "Block scanner hosting networks%" }]');
 		expect(query).toContain('description_like: "Block non-JP%"');
 
 		const wh = calls.find((c) => c.url === 'https://hook.example/gwh')!.body;
@@ -135,6 +135,45 @@ describe('daily totals come from the aggregate query', () => {
 		expect(blocks).toContain('国別: US (2), DE (1)');
 		// 海外拒否の明細は、ほかのイベントの明細に混ぜない
 		expect(blocks).not.toContain(geoRule);
+	});
+
+	it('separates scanner hosting networks from the other events', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-hosting'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'hwh', type: 'webhook', url: 'https://hook.example/hwh' }));
+		await stub.addEndpoint(createTestEndpoint({ id: 'hsl', type: 'slack', url: 'https://hook.example/hsl' }));
+		const hostingRule = 'Block scanner hosting networks (13 ASNs)';
+		const calls = captureCalls({
+			data: { viewer: { zones: [{
+				firewallEventsAdaptive: [detail('scan', '2026-12-14T20:00:00Z', 'alc.ippoan.org')],
+				hostingEvents: [{ ...detail('net', '2026-12-14T20:10:00Z', 'stash.mtamaramu.com'), description: hostingRule }],
+				hostRows: [{ clientRequestHTTPHost: 'alc.ippoan.org', sampleInterval: 1 }],
+				hostingRows: [{ clientRequestHTTPHost: 'stash.mtamaramu.com', clientCountryName: 'NL', description: hostingRule, sampleInterval: 4 }],
+				count_block: [{ count: 1 }],
+				count_hosting: [{ count: 4 }],
+			}] } },
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const query = calls.find((c) => c.url.includes('api.cloudflare.com'))!.body.query;
+		expect(query).toContain('description_like: "Block scanner hosting networks%"');
+
+		const wh = calls.find((c) => c.url === 'https://hook.example/hwh')!.body;
+		expect(wh.count).toBe(1);
+		expect(wh.classification.categories.flatMap((c: any) => c.hosts)).toEqual([{ host: 'alc.ippoan.org', count: 1 }]);
+		expect(wh.hostingBlocked).toEqual({
+			total: 4,
+			countries: [{ name: 'NL', count: 4 }],
+			hosts: [{ name: 'stash.mtamaramu.com', count: 4 }],
+		});
+		expect(wh.rules.own[0].count).toBe(4);
+
+		const sl = calls.find((c) => c.url === 'https://hook.example/hsl')!.body;
+		expect(sl.text).toBe('🚨 1 Security Events Detected 🕸業者の網 4');
+		const blocks = JSON.stringify(sl.blocks);
+		expect(blocks).toContain('スキャン業者の網ごと遮断');
+		// 明細は、ほかのイベントの明細に混ぜない
+		expect(blocks).not.toContain(hostingRule);
 	});
 
 	it('handles a batch that has only geo blocks (no aggregate stats)', async () => {
