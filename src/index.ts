@@ -11,11 +11,10 @@ import {
 	renderClassificationMrkdwn,
 	isGeoBlock,
 	summarizeGeo,
-	geoSubjectSuffix,
 	renderGeoLines,
 	GEO_RULE_PREFIX,
 	isHostingBlock,
-	hostingSubjectSuffix,
+	totalText,
 	HOSTING_RULE_PREFIX,
 	summarizeRules,
 	renderRuleLines,
@@ -85,7 +84,7 @@ const HOST_ROWS_LIMIT_PER_ZONE = 10000;
 /**
  * 対象期間全体の件数。明細 (limit 付き) の件数ではない。
  *
- * - total / byAction: `firewallEventsAdaptiveByTimeGroups` の count (集計クエリ)。
+ * - total / byAction: 別枠 (geo / hosting) も含む総数。`firewallEventsAdaptiveByTimeGroups` の count (集計クエリ)。
  *   Free プランの zone では `firewallEventsAdaptiveGroups` が無効
  *   (settings.enabled=false) で、ByTimeGroups には action / host の dimension が
  *   無いため、action は filter を変えた alias で 1 本ずつ数える。
@@ -99,9 +98,9 @@ interface EventStats {
 	total: number;
 	byAction: Record<string, number>;
 	hostCounts: Array<{ host: string; count: number }>;
-	/** 海外からのアクセスを拒否した分。total / byAction / hostCounts には含まない。 */
+	/** 海外からのアクセスを拒否した分。total / byAction に含み、hostCounts には含まない。 */
 	geo: { total: number; rows: GeoRow[] };
-	/** スキャン業者の網ごと遮断した分。geo と同じく total / byAction / hostCounts には含まない。 */
+	/** スキャン業者の網ごと遮断した分。geo と同じく total / byAction に含み、hostCounts には含まない。 */
 	hosting: { total: number; rows: GeoRow[] };
 	/** 遮断ルール別の件数の元になる行 (別枠の分も含む)。 */
 	ruleRows: Array<{ rule: string; count: number }>;
@@ -131,12 +130,12 @@ function statsFromEvents(allEvents: SecurityEvent[]): EventStats {
 		rows: list.map((e) => ({ host: e.host, country: e.country, count: 1 })),
 	});
 	const byAction: Record<string, number> = {};
-	for (const e of events) byAction[e.action] = (byAction[e.action] ?? 0) + 1;
+	for (const e of allEvents) byAction[e.action] = (byAction[e.action] ?? 0) + 1;
 	const times = allEvents.map((e) => e.timestamp).sort();
 	return {
 		start: times[0] ?? '',
 		end: times[times.length - 1] ?? '',
-		total: events.length,
+		total: allEvents.length,
 		byAction,
 		hostCounts: events.map((e) => ({ host: e.host, count: 1 })),
 		geo: separate(geoEvents),
@@ -377,7 +376,7 @@ export class NotificationManager extends DurableObject<Env> {
 						sampleInterval`;
 		const actionCounts = ACTIONS.map((a) => `
 					count_${a}: firewallEventsAdaptiveByTimeGroups(
-						filter: { ${range} action: "${a}" ${notSeparate} }
+						filter: { ${range} action: "${a}" }
 						limit: 1
 					) { count }`).join('');
 
@@ -636,7 +635,8 @@ export class NotificationManager extends DurableObject<Env> {
 		const { events } = splitEvents(allEvents);
 		const geo = summarizeGeo(stats.geo.total, stats.geo.rows);
 		const hosting = summarizeGeo(stats.hosting.total, stats.hosting.rows);
-		const headline = `🚨 ${stats.total} Security Events Detected${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
+		const headline = `🚨 ${totalText(stats.total, hosting.total, geo.total)}`;
+		const otherTotal = stats.total - hosting.total - geo.total;
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
 
@@ -724,13 +724,13 @@ export class NotificationManager extends DurableObject<Env> {
 			});
 		});
 
-		if (stats.total > displayEvents.length) {
+		if (otherTotal > displayEvents.length) {
 			blocks.push({
 				type: 'context',
 				elements: [
 					{
 						type: 'mrkdwn',
-						text: `... and ${stats.total - displayEvents.length} more events`
+						text: `... and ${otherTotal - displayEvents.length} more events`
 					}
 				]
 			});
@@ -759,17 +759,18 @@ export class NotificationManager extends DurableObject<Env> {
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
 		const protect = hostsToProtect(summary, stats.auth);
-		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(protect)}${verdictSubjectSuffix(stats.verdicts)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
+		const totals = totalText(stats.total, hosting.total, geo.total);
+		const subject = `[CF Security] ${totals}${classificationSubjectSuffix(protect)}${verdictSubjectSuffix(stats.verdicts)}`;
 
 		const geoHtml = geo.total > 0
 			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
-<p>国外からの閲覧を止めるルールで拒否した分です。上の件数には含みません。</p>
+<p>国外からの閲覧を止めるルールで拒否した分です。総数 ${stats.total} 件のうちの ${geo.total} 件です。</p>
 <ul>${renderGeoLines(geo).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${renderEventTable(geoEvents, geo.total)}`
 			: '';
 		const hostingHtml = hosting.total > 0
 			? `<h2>🕸 スキャン業者の網ごと遮断: ${hosting.total} 件</h2>
-<p>偵察の多い業者を網ごと止めるルールで遮断した分です。上の件数には含みません。</p>
+<p>偵察の多い業者を網ごと止めるルールで遮断した分です。総数 ${stats.total} 件のうちの ${hosting.total} 件です。</p>
 <ul>${renderGeoLines(hosting).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${renderEventTable(hostingEvents, hosting.total)}`
 			: '';
@@ -794,15 +795,16 @@ ${renderEventTable(hostingEvents, hosting.total)}`
 <ul>${renderProtectLines(protect).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
 ${stats.passed === undefined ? '' : renderPassedHtml(stats.passed, stats.verdicts, escapeHtml)}
-<h2>🚨 ${stats.total} Cloudflare Security Events</h2>
+<h2>🚨 ${totals}</h2>
 <p><b>Summary:</b> ${escapeHtml(summaryText)}</p>
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
 <h3>遮断ルール別の件数</h3>
 <ul>${renderRuleLines(summarizeRules(stats.ruleRows)).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
-<p>別枠の分 (海外拒否・スキャン業者の網) も含みます。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
+<p>足すと総数になります。1 回のアクセスは、最初に当たったルールだけに数えます。</p>
 ${networksHtml}
 ${truncatedNote}
-${renderEventTable(events, stats.total)}
+<h3>スキャン業者の網・海外拒否を除いた分の明細</h3>
+${renderEventTable(events, stats.total - hosting.total - geo.total)}
 ${geoHtml}
 ${hostingHtml}
 ${settledHtml}
