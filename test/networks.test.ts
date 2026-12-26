@@ -102,9 +102,11 @@ describe('networks', () => {
 		const html = renderPassedHtml(s, escape);
 		expect(html).toContain('GET /y (4), GET /&lt;x> (1)');
 		expect(html).toContain('<td>GitHub-Hookshot, 自動ブラウザ</td>');
-		expect(html).toContain('Google (US, FI)');
+		// 1 件も成功の無い相手は、行にせず合計だけ書く
+		expect(html).not.toContain('Google (US, FI)');
+		expect(html).toContain('中身を 1 件も返していない相手が 2 組: 無し (404) 9 件、認証で拒否 2 件、転送 2 件、その他 0 件');
 		expect(html).toContain('Claude 6 件');
-		expect(html).not.toContain('ほか');
+		expect(html).not.toContain('⚠️');
 	});
 
 	it('names agents for the table', () => {
@@ -140,10 +142,11 @@ describe('networks', () => {
 	});
 
 	it('caps the response rows and paths, and says so when logs are unavailable', () => {
-		const rows = Array.from({ length: 31 }, (_, i) => passed(i + 1, `n${i}`, 'US', 1, 'a', 200));
+		const rows = Array.from({ length: 101 }, (_, i) => passed(i + 1, `n${i}`, 'US', 1, 'a', 200));
 		const paths = Array.from({ length: 5 }, (_, i) => passed(1, 'n0', 'US', 1, 'a', 200, `GET /${i}`));
 		const html = renderPassedHtml(summarizePassed(rows, paths), escape);
-		expect(html).toContain('ほか 1 組');
+		expect(html).toContain('成功のある相手がほかに 1 組');
+		expect(html).not.toContain('1 件も返していない');
 		expect(html).toContain('ほか 2 種類');
 		expect(html).not.toContain('自分のサービス');
 		expect(renderPassedHtml(null, escape)).toContain(NETWORKS_FALLBACK_NOTE);

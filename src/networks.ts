@@ -185,7 +185,8 @@ const OWN_SERVICES: ReadonlyMap<string, string> = new Map([
 	['Anthropic, PBC', 'Claude'],
 	['GitHub, Inc.', 'GitHub'],
 ]);
-const RESPONSES_LIMIT = 30;
+/** 成功のある相手は全部載せる。万一多すぎるときにメールが壊れないための上限。 */
+const RESPONSES_LIMIT = 100;
 const PATHS_PER_ROW = 3;
 
 export interface PassedResponse {
@@ -313,11 +314,16 @@ export function renderPassedHtml(summary: PassedSummary | null, escape: (s: stri
 	};
 	const agents = (p: PassedResponse) => p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ');
 	const table = (list: PassedResponse[], who: string, whoOf: (p: PassedResponse) => string, extra?: string) => {
-		const rows = list.slice(0, RESPONSES_LIMIT).map((p) => {
+		// 中身を返した相手は 1 件でも必ず載せ、1 件も返していない相手だけをまとめる
+		const answered = list.filter((p) => p.ok > 0);
+		const refused = list.filter((p) => p.ok === 0);
+		const sum = (key: 'redirected' | 'denied' | 'notFound' | 'other') => refused.reduce((n, p) => n + p[key], 0);
+		const rows = answered.slice(0, RESPONSES_LIMIT).map((p) => {
 			const cells = [p.host, whoOf(p), p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p)];
 			return `<tr>${(extra ? [...cells, agents(p)] : cells).map(cell).join('')}</tr>`;
 		}).join('');
-		const rest = list.length > RESPONSES_LIMIT ? `<p>ほか ${list.length - RESPONSES_LIMIT} 組</p>` : '';
+		const rest = (answered.length > RESPONSES_LIMIT ? `<p>⚠️ 成功のある相手がほかに ${answered.length - RESPONSES_LIMIT} 組あります (載せきれない分)</p>` : '')
+			+ (refused.length > 0 ? `<p>このほか、中身を 1 件も返していない相手が ${refused.length} 組: 無し (404) ${sum('notFound')} 件、認証で拒否 ${sum('denied')} 件、転送 ${sum('redirected')} 件、その他 ${sum('other')} 件</p>` : '');
 		return `<table border="1" cellpadding="4" style="border-collapse: collapse;">
 <tr><th>host</th><th>${who}</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th>${extra ? `<th>${extra}</th>` : ''}</tr>
 ${rows}
