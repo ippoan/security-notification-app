@@ -106,7 +106,7 @@ export function judgePassed(passed: PassedSummary, config: AuthChecksConfig, acc
 	return { attention, settled };
 }
 
-/** 件名の末尾に付ける「要確認 N」。 */
+/** 件名の件数の前に付ける「要確認 N」。 */
 export function verdictSubjectSuffix(v: PassedVerdicts | undefined): string {
 	return v && v.attention.length > 0 ? ` 🔴要確認 ${v.attention.length}` : '';
 }
