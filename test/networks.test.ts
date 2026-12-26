@@ -1,18 +1,24 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import {
-	summarizeNetworks, parsePassedNetworks, passedNetworksQuery, renderNetworksHtml, NETWORKS_FALLBACK_NOTE, type NetworkRow,
+	summarizeNetworks, parsePassed, passedQuery, renderNetworksHtml, renderPassedHtml, summarizePassed, NETWORKS_FALLBACK_NOTE,
+	type NetworkRow, type PassedRow,
 } from '../src/networks';
 import { testEnv, setupTestEnvironment, createTestEndpoint } from './helpers/test-helpers';
 
 const row = (asn: number, name: string, country: string, count: number): NetworkRow => ({ asn, name, country, count });
-const aggregate = (asn: number, org: string, country: string, value: number) => ({
+const aggregate = (asn: number, org: string, country: string, value: number, host = 'a.ippoan.org', status = 404, trigger = '') => ({
 	value,
 	groups: [
 		{ key: '$workers.event.request.cf.asn', value: asn },
 		{ key: '$workers.event.request.cf.asOrganization', value: org },
 		{ key: '$workers.event.request.cf.country', value: country },
+		{ key: '$workers.event.request.headers.host', value: host },
+		{ key: '$workers.event.response.status', value: status },
+		{ key: '$metadata.trigger', value: trigger },
 	],
 });
+const passed = (asn: number, name: string, country: string, count: number, host: string, status: number, trigger = ''): PassedRow =>
+	({ asn, name, country, count, host, status, trigger });
 const telemetry = (...aggregates: unknown[]) => ({ success: true, result: { calculations: [{ aggregates }] } });
 const escape = (s: string) => s.replace(/</g, '&lt;');
 
@@ -46,10 +52,52 @@ describe('networks', () => {
 	});
 
 	it('reads telemetry aggregates and rejects other shapes', () => {
-		expect(parsePassedNetworks(telemetry(aggregate(1, 'a', 'US', 3), { value: 2 }))).toEqual([row(1, 'a', 'US', 3), row(0, '', '', 2)]);
-		expect(() => parsePassedNetworks({ success: false })).toThrow();
-		const q = passedNetworksQuery(new Date(1000), new Date(2000)) as any;
+		expect(parsePassed(telemetry(aggregate(1, 'a', 'US', 3, 'h', 200, 'GET /'), { value: 2 }))).toEqual([
+			passed(1, 'a', 'US', 3, 'h', 200, 'GET /'), passed(0, '', '', 2, '', 0, ''),
+		]);
+		expect(() => parsePassed({ success: false })).toThrow();
+		const q = passedQuery(new Date(1000), new Date(2000), false) as any;
 		expect(q.timeframe).toEqual({ from: 1000, to: 2000 });
+		expect(JSON.stringify(q.parameters.groupBys)).not.toContain('$metadata.trigger');
+		const p = passedQuery(new Date(1000), new Date(2000), true) as any;
+		expect(p.parameters.groupBys.at(-1).value).toBe('$metadata.trigger');
+		expect(p.parameters.filters).toHaveLength(4);
+	});
+
+	it('groups what the Workers returned by host and network, successes first', () => {
+		const s = summarizePassed(
+			[
+				passed(1, 'Google', 'US', 9, 'a', 404), passed(1, 'Google', 'FI', 1, 'a', 401), passed(1, 'Google', 'US', 2, 'a', 302),
+				passed(2, 'X', 'NL', 1, 'b', 200), passed(2, 'X', 'NL', 1, 'b', 500), passed(3, 'Y', 'NL', 1, 'a', 403),
+				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200), passed(396982, 'Anthropic, PBC', 'US', 1, 'b', 200),
+			],
+			[
+				passed(2, 'X', 'NL', 1, 'b', 200, 'GET /<x>'), passed(2, 'X', 'NL', 3, 'b', 200, 'GET /y'), passed(2, 'X', 'DE', 1, 'b', 200, 'GET /y'),
+				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200, 'POST /mcp'),
+			],
+		);
+		expect(s.rows.map((r) => [r.host, r.name, r.ok, r.redirected, r.denied, r.notFound, r.other])).toEqual([
+			['b', 'X', 1, 0, 0, 0, 1],
+			['a', 'Google', 0, 2, 1, 9, 0],
+			['a', 'Y', 0, 0, 1, 0, 0],
+		]);
+		expect(s.rows[0].okPaths).toEqual([{ path: 'GET /y', count: 4 }, { path: 'GET /<x>', count: 1 }]);
+		expect(s.own).toEqual([{ name: 'Claude', count: 6 }]);
+		const html = renderPassedHtml(s, escape);
+		expect(html).toContain('GET /y (4), GET /&lt;x> (1)');
+		expect(html).toContain('Google (US, FI)');
+		expect(html).toContain('Claude 6 件');
+		expect(html).not.toContain('ほか');
+	});
+
+	it('caps the response rows and paths, and says so when logs are unavailable', () => {
+		const rows = Array.from({ length: 31 }, (_, i) => passed(i + 1, `n${i}`, 'US', 1, 'a', 200));
+		const paths = Array.from({ length: 5 }, (_, i) => passed(1, 'n0', 'US', 1, 'a', 200, `GET /${i}`));
+		const html = renderPassedHtml(summarizePassed(rows, paths), escape);
+		expect(html).toContain('ほか 1 組');
+		expect(html).toContain('ほか 2 種類');
+		expect(html).not.toContain('自分のサービス');
+		expect(renderPassedHtml(null, escape)).toContain(NETWORKS_FALLBACK_NOTE);
 	});
 });
 

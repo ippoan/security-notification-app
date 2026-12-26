@@ -7,6 +7,7 @@ import {
 	summarize,
 	summarizeCounts,
 	classificationSubjectSuffix,
+	renderProtectLines,
 	renderClassificationLines,
 	renderClassificationMrkdwn,
 	renderClassificationHtml,
@@ -153,8 +154,23 @@ describe('rendering helpers', () => {
 	const empty = summarize([]);
 
 	it('classificationSubjectSuffix shows actionable count, empty when none', () => {
-		expect(classificationSubjectSuffix(manyUnknown)).toBe(' ⚠️要対応 6');
+		expect(classificationSubjectSuffix(manyUnknown)).toBe(' ⚠️要対応 6 host');
 		expect(classificationSubjectSuffix(onlyGated)).toBe('');
+	});
+
+	it('leads with the hosts that need a decision, merging ports', () => {
+		const s = summarizeCounts([
+			{ host: 'x-preview.ippoan.org', count: 2 },
+			{ host: 'x-preview.ippoan.org:8443', count: 3 },
+			{ host: 'other.example', count: 1 },
+			{ host: 'home.ippoan.org', count: 9 },
+		]);
+		expect(renderProtectLines(s)).toEqual([
+			'x-preview.ippoan.org — 名前が開発・社内向けなのに、CF Access の設定が無い (今回の 5 件は遮断済み)',
+			'other.example — 公開してよい host の一覧に無く、CF Access の設定も無い (今回の 1 件は遮断済み)',
+		]);
+		expect(classificationSubjectSuffix(s)).toBe(' ⚠️要対応 2 host');
+		expect(renderProtectLines(onlyGated)[0]).toMatch(/^なし/);
 	});
 
 	it('always renders all 4 category lines (incl 0-count ⚠️/❓), with 0 → なし', () => {
@@ -190,7 +206,7 @@ describe('rendering helpers', () => {
 			return s.replace(/&/g, '&amp;');
 		};
 		const html = renderClassificationHtml(onlyGated, escape);
-		expect(html).toContain('<h3>CF Access 観点の分類</h3>');
+		expect(html).toContain('<h3>参考: 攻撃を受けた host の内訳</h3>');
 		expect(html).toContain('<b>1</b>');
 		expect((html.match(/<li>/g) || []).length).toBe(4); // all 4 categories
 		expect(calls.length).toBeGreaterThan(0); // escaper was invoked

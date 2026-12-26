@@ -66,11 +66,25 @@ export function summarizeNetworks(passed: NetworkRow[] | null, blocked: NetworkR
 	return Array.from(byAsn.values()).sort((a, b) => (b.passed ?? 0) - (a.passed ?? 0) || b.blocked - a.blocked);
 }
 
-/** Workers Observability へのクエリ。AS・国別に、Worker が 404 を返した件数を数える。 */
-export function passedNetworksQuery(start: Date, end: Date): unknown {
+/** WAF を通って Worker に届いた国外からのアクセス (同じ組み合わせの合計)。 */
+export interface PassedRow extends NetworkRow {
+	host: string;
+	/** Worker が返した HTTP status。0 = 途中で切れた・WebSocket など。 */
+	status: number;
+	/** 「GET /path」。paths のクエリのときだけ入る。 */
+	trigger: string;
+}
+
+const PASSED_ROWS_LIMIT = 2000;
+
+/**
+ * Workers Observability へのクエリ。WAF を通った国外からのアクセスを、業者・host・status 別に数える。
+ * paths = true は成功 (2xx) だけをパス別に数える (404 まで入れると探られたパスの種類で上限に届く)。
+ */
+export function passedQuery(start: Date, end: Date, paths: boolean): unknown {
 	const str = (key: string) => ({ type: 'string', value: `$workers.event.request.cf.${key}` });
 	return {
-		queryId: 'security-notification-networks',
+		queryId: paths ? 'security-notification-passed-paths' : 'security-notification-passed',
 		view: 'calculations',
 		dry: true,
 		timeframe: { from: start.getTime(), to: end.getTime() },
@@ -79,13 +93,21 @@ export function passedNetworksQuery(start: Date, end: Date): unknown {
 			filterCombination: 'and',
 			filters: [
 				{ key: '$metadata.origin', operation: 'eq', type: 'string', value: 'fetch' },
-				{ key: '$workers.event.response.status', operation: 'eq', type: 'number', value: 404 },
 				{ key: '$workers.event.request.cf.country', operation: 'neq', type: 'string', value: HOME_COUNTRY },
+				...(paths
+					? [
+						{ key: '$workers.event.response.status', operation: 'gte', type: 'number', value: 200 },
+						{ key: '$workers.event.response.status', operation: 'lt', type: 'number', value: 300 },
+					]
+					: []),
 			],
 			calculations: [{ operator: 'count', alias: 'n' }],
-			groupBys: [{ type: 'number', value: '$workers.event.request.cf.asn' }, str('asOrganization'), str('country')],
+			groupBys: [{ type: 'number', value: '$workers.event.request.cf.asn' }, str('asOrganization'), str('country'),
+				{ type: 'string', value: '$workers.event.request.headers.host' },
+				{ type: 'number', value: '$workers.event.response.status' },
+				...(paths ? [{ type: 'string', value: '$metadata.trigger' }] : [])],
 			orderBy: { value: 'n', order: 'desc' },
-			limit: 200,
+			limit: PASSED_ROWS_LIMIT,
 		},
 	};
 }
@@ -96,12 +118,20 @@ interface TelemetryResponse {
 }
 
 /** クエリの応答を行にする。形が違えば throw (呼び側で「取れなかった」にする)。 */
-export function parsePassedNetworks(body: unknown): NetworkRow[] {
+export function parsePassed(body: unknown): PassedRow[] {
 	const aggregates = (body as TelemetryResponse).result?.calculations?.[0]?.aggregates;
 	if (!Array.isArray(aggregates)) throw new Error('unexpected telemetry response');
 	return aggregates.map((a) => {
-		const get = (key: string) => a.groups?.find((g) => g.key === `$workers.event.request.cf.${key}`)?.value ?? '';
-		return { asn: Number(get('asn')), name: String(get('asOrganization')), country: String(get('country')), count: a.value };
+		const get = (key: string) => a.groups?.find((g) => g.key === key)?.value ?? '';
+		return {
+			asn: Number(get('$workers.event.request.cf.asn')),
+			name: String(get('$workers.event.request.cf.asOrganization')),
+			country: String(get('$workers.event.request.cf.country')),
+			host: String(get('$workers.event.request.headers.host')),
+			status: Number(get('$workers.event.response.status')),
+			trigger: String(get('$metadata.trigger')),
+			count: a.value,
+		};
 	});
 }
 
@@ -122,3 +152,104 @@ ${rows}
 }
 
 export const NETWORKS_FALLBACK_NOTE = '※ Worker のログを取れなかったため、「すり抜け」は出せていません (token に Observability の読み取り権限が要ります)。';
+
+// --- WAF を通ったあとの応答 ---
+
+/**
+ * 自分で使っているサービス (業者名 → 表示名)。表に混ぜると見知らぬ相手が埋もれるので、件数だけ書く。
+ * AS 番号では見分けられない (Claude は Google と同じ 396982 で記録される。2026-12-26 に実測)。
+ */
+const OWN_SERVICES: ReadonlyMap<string, string> = new Map([
+	['Anthropic, PBC', 'Claude'],
+	['GitHub, Inc.', 'GitHub'],
+]);
+const RESPONSES_LIMIT = 30;
+const PATHS_PER_ROW = 3;
+
+export interface PassedResponse {
+	host: string;
+	name: string;
+	countries: string[];
+	/** 2xx: 中身を返した。 */
+	ok: number;
+	/** 3xx: ログイン画面などへ転送した。 */
+	redirected: number;
+	/** 401 / 403: 認証で断った。 */
+	denied: number;
+	/** 404。 */
+	notFound: number;
+	/** それ以外 (ほかの 4xx・5xx・途中で切れたもの)。 */
+	other: number;
+	/** 成功したパス (多い順、全件)。 */
+	okPaths: Array<{ path: string; count: number }>;
+}
+
+export interface PassedSummary {
+	/** 成功 → 件数の多い順。 */
+	rows: PassedResponse[];
+	own: Array<{ name: string; count: number }>;
+}
+
+function responseKind(status: number): 'ok' | 'redirected' | 'denied' | 'notFound' | 'other' {
+	if (status >= 200 && status < 300) return 'ok';
+	if (status >= 300 && status < 400) return 'redirected';
+	if (status === 401 || status === 403) return 'denied';
+	return status === 404 ? 'notFound' : 'other';
+}
+
+/** 通過した分を host と業者の組でまとめる。okPathRows は成功した分のパス別の行。 */
+export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): PassedSummary {
+	const own = new Map<string, number>();
+	const byKey = new Map<string, PassedResponse>();
+	const keyOf = (r: PassedRow) => `${r.host} ${r.name}`;
+	for (const r of all) {
+		const service = OWN_SERVICES.get(r.name);
+		if (service) {
+			own.set(service, (own.get(service) ?? 0) + r.count);
+			continue;
+		}
+		let p = byKey.get(keyOf(r));
+		if (!p) {
+			p = { host: r.host, name: r.name, countries: [], ok: 0, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: [] };
+			byKey.set(keyOf(r), p);
+		}
+		p[responseKind(r.status)] += r.count;
+		if (!p.countries.includes(r.country)) p.countries.push(r.country);
+	}
+	for (const r of okPathRows) {
+		const p = byKey.get(keyOf(r));
+		if (!p) continue;
+		const known = p.okPaths.find((o) => o.path === r.trigger);
+		if (known) known.count += r.count;
+		else p.okPaths.push({ path: r.trigger, count: r.count });
+	}
+	const total = (p: PassedResponse) => p.ok + p.redirected + p.denied + p.notFound + p.other;
+	const rows = Array.from(byKey.values()).sort((a, b) => b.ok - a.ok || total(b) - total(a));
+	for (const p of rows) p.okPaths.sort((a, b) => b.count - a.count);
+	return { rows, own: Array.from(own, ([name, count]) => ({ name, count })) };
+}
+
+/** email の表。escape は呼び出し側の escapeHtml を注入。 */
+export function renderPassedHtml(summary: PassedSummary | null, escape: (s: string) => string): string {
+	const title = '<h2>🚪 WAF を通ったあとの応答 (国外から)</h2>';
+	if (!summary) return `${title}\n<p>${NETWORKS_FALLBACK_NOTE}</p>`;
+	const cell = (v: string | number) => `<td${typeof v === 'number' ? ' style="text-align:right"' : ''}>${escape(String(v))}</td>`;
+	const paths = (p: PassedResponse) => {
+		const shown = p.okPaths.slice(0, PATHS_PER_ROW).map((o) => `${o.path} (${o.count})`);
+		if (p.okPaths.length > PATHS_PER_ROW) shown.push(`ほか ${p.okPaths.length - PATHS_PER_ROW} 種類`);
+		return shown.join(', ');
+	};
+	const rows = summary.rows.slice(0, RESPONSES_LIMIT).map((p) =>
+		`<tr>${[p.host, `${p.name} (${p.countries.join(', ')})`, p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p)].map(cell).join('')}</tr>`,
+	).join('');
+	const rest = summary.rows.length > RESPONSES_LIMIT ? `<p>ほか ${summary.rows.length - RESPONSES_LIMIT} 組</p>` : '';
+	const own = summary.own.length > 0
+		? `<p>表から除いた自分のサービス: ${escape(summary.own.map((o) => `${o.name} ${o.count} 件`).join(', '))}</p>`
+		: '';
+	return `${title}
+<p>WAF で止まらず Worker まで届いた分です。「成功」は中身を返した件数なので、見覚えのないパスが無いかを見ます。ログ保存が off の Worker の分は出ません。</p>
+<table border="1" cellpadding="4" style="border-collapse: collapse;">
+<tr><th>host</th><th>業者 (国)</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th></tr>
+${rows}
+</table>${rest}${own}`;
+}
