@@ -69,12 +69,14 @@ describe('networks', () => {
 			passed(1, 'a', 'US', 3, 'h', 200, 'GET /'), passed(0, '', '', 2, '', 0, ''),
 		]);
 		expect(() => parsePassed({ success: false })).toThrow();
-		const q = passedQuery(new Date(1000), new Date(2000), false) as any;
+		const q = passedQuery(new Date(1000), new Date(2000), 'all') as any;
 		expect(q.timeframe).toEqual({ from: 1000, to: 2000 });
 		expect(JSON.stringify(q.parameters.groupBys)).not.toContain('$metadata.trigger');
-		const p = passedQuery(new Date(1000), new Date(2000), true) as any;
+		const p = passedQuery(new Date(1000), new Date(2000), 'paths') as any;
 		expect(p.parameters.groupBys.slice(-2).map((g: any) => g.value)).toEqual(['$metadata.trigger', '$workers.event.request.headers.user-agent']);
 		expect(p.parameters.filters).toHaveLength(4);
+		const t = passedQuery(new Date(1000), new Date(2000), 'tests') as any;
+		expect(t.parameters.filters.at(-1)).toMatchObject({ operation: 'regex', value: expect.stringContaining('ippoan-') });
 	});
 
 	it('groups what the Workers returned by host and network, successes first', () => {
@@ -85,7 +87,7 @@ describe('networks', () => {
 				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200), passed(396982, 'Anthropic, PBC', 'US', 1, 'b', 200),
 			],
 			[
-				passed(2, 'X', 'NL', 1, 'b', 200, 'GET /<x>', 'Mozilla/5.0 (X11)'), passed(2, 'X', 'NL', 3, 'b', 200, 'GET /y', 'GitHub-Hookshot/61a'), passed(2, 'X', 'DE', 1, 'b', 200, 'GET /y', 'GitHub-Hookshot/62b'),
+				passed(2, 'X', 'NL', 1, 'b', 200, 'GET /<x>', 'Mozilla/5.0 (X11) HeadlessChrome/159.0'), passed(2, 'X', 'NL', 3, 'b', 200, 'GET /y', 'GitHub-Hookshot/61a'), passed(2, 'X', 'DE', 1, 'b', 200, 'GET /y', 'GitHub-Hookshot/62b'),
 				passed(396982, 'Anthropic, PBC', 'US', 5, 'a', 200, 'POST /mcp'),
 			],
 		);
@@ -95,14 +97,46 @@ describe('networks', () => {
 			['a', 'Y', 0, 0, 1, 0, 0],
 		]);
 		expect(s.rows[0].okPaths).toEqual([{ path: 'GET /y', count: 4 }, { path: 'GET /<x>', count: 1 }]);
-		expect(s.rows[0].agents).toEqual([{ name: 'GitHub-Hookshot', count: 4 }, { name: 'ブラウザ', count: 1 }]);
+		expect(s.rows[0].agents).toEqual([{ name: 'GitHub-Hookshot', count: 4 }, { name: '自動ブラウザ', count: 1 }]);
 		expect(s.own).toEqual([{ name: 'Claude', count: 6 }]);
 		const html = renderPassedHtml(s, escape);
 		expect(html).toContain('GET /y (4), GET /&lt;x> (1)');
-		expect(html).toContain('<td>GitHub-Hookshot, ブラウザ</td>');
+		expect(html).toContain('<td>GitHub-Hookshot, 自動ブラウザ</td>');
 		expect(html).toContain('Google (US, FI)');
 		expect(html).toContain('Claude 6 件');
 		expect(html).not.toContain('ほか');
+	});
+
+	it('names agents for the table', () => {
+		const agents = ['Mozilla/5.0 (X11; Linux) Chrome/1', '', 'curl/8.5.0'].map((agent) =>
+			summarizePassed([passed(1, 'X', 'NL', 1, 'h', 200)], [passed(1, 'X', 'NL', 1, 'h', 200, 'GET /', agent)]).rows[0].agents[0].name);
+		expect(agents).toEqual(['ブラウザ', '名乗り無し', 'curl']);
+	});
+
+	it('moves our own GitHub and test traffic to a separate table', () => {
+		const HOOK = 'GitHub-Hookshot/61a';
+		const s = summarizePassed(
+			[passed(8075, 'Microsoft', 'US', 10, 'ci', 200), passed(8075, 'Microsoft', 'US', 4, 'auth', 401), passed(1, 'X', 'NL', 1, 'ci', 404)],
+			[passed(8075, 'Microsoft', 'US', 8, 'ci', 200, 'POST /webhooks', HOOK), passed(8075, 'Microsoft', 'US', 2, 'ci', 200, 'GET /admin', 'curl/8')],
+			[
+				passed(8075, 'Microsoft', 'US', 5, 'ci', 200, 'POST /webhooks', HOOK), passed(8075, 'Microsoft', 'US', 3, 'ci', 200, 'POST /webhooks', HOOK),
+				passed(8075, 'Microsoft', 'US', 4, 'auth', 401, 'GET /x', 'Mozilla/5.0 (X11) HeadlessChrome/159 ippoan-auth-check/1.0'),
+			],
+		);
+		// 目印の無い分だけが、業者の表に残る
+		expect(s.rows.map((r) => [r.host, r.name, r.ok, r.notFound, r.okPaths, r.agents])).toEqual([
+			['ci', 'Microsoft', 2, 0, [{ path: 'GET /admin', count: 2 }], [{ name: 'curl', count: 2 }]],
+			['ci', 'X', 0, 1, [], []],
+		]);
+		expect(s.tests.map((r) => [r.host, r.ok, r.denied, r.agents[0].name, r.okPaths])).toEqual([
+			['ci', 8, 0, 'GitHub-Hookshot', [{ path: 'POST /webhooks', count: 8 }]],
+			['auth', 0, 4, 'ippoan-auth-check', []],
+		]);
+		const [main, tests] = renderPassedHtml(s, escape).split('🏠 自分たちの通信');
+		expect(main).toContain('GET /admin (2)');
+		expect(main).not.toContain('POST /webhooks');
+		expect(tests).toContain('POST /webhooks (8)');
+		expect(renderPassedHtml(summarizePassed([], []), escape)).not.toContain('🏠');
 	});
 
 	it('caps the response rows and paths, and says so when logs are unavailable', () => {

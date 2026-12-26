@@ -8,7 +8,7 @@ const config: AuthChecksConfig = {
 	refuse: { bus: ['POST /x?q=1', 'WS /y'] },
 };
 const passed = (...paths: string[]): PassedSummary => ({
-	own: [],
+	own: [], tests: [],
 	rows: [{ host: 'bus-staging:8443', name: 'X', countries: ['US'], ok: 1, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: paths.map((path) => ({ path, count: 1 })), agents: [] }],
 });
 const FOUND = { Status: 0, Answer: [{ data: '192.0.2.1' }] };
@@ -55,13 +55,16 @@ describe('auth checks', () => {
 	});
 
 	it('marks a host closed only when DNS has no record and nothing reached a Worker', async () => {
-		const run = (dns: (url: string) => unknown, p: PassedSummary | null = { rows: [], own: [] }) => runAuthChecks(['gone', 'bus-staging'], p, fetcher(() => 401, undefined, dns));
+		const run = (dns: (url: string) => unknown, p: PassedSummary | null = { rows: [], own: [], tests: [] }) => runAuthChecks(['gone', 'bus-staging'], p, fetcher(() => 401, undefined, dns));
 		const gone = (answer: unknown) => (url: string) => (url.includes('name=gone&') ? answer : FOUND);
 		for (const answer of [{ Status: 3 }, { Status: 0 }]) {
 			const r = await run(gone(answer));
 			expect(r.get('gone')!.closed).toBe(true);
 			expect(r.get('bus-staging')!.verified).toHaveLength(2);
 		}
+		// テストの目印を名乗っていても、Worker に届いていれば閉じたとしない
+		const marked: PassedSummary = { own: [], rows: [], tests: [{ ...passed('GET /').rows[0], host: 'gone' }] };
+		expect((await run(gone({ Status: 3 }), marked)).has('gone')).toBe(false);
 		// AAAA だけある・問い合わせの失敗・Worker に届いている・ログが無い、は閉じたとしない
 		expect((await run((url) => (url.includes('type=AAAA') ? FOUND : { Status: 3 }))).has('gone')).toBe(false);
 		expect((await run(gone({ Status: 2 }))).has('gone')).toBe(false);

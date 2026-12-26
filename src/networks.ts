@@ -78,15 +78,23 @@ export interface PassedRow extends NetworkRow {
 }
 
 const PASSED_ROWS_LIMIT = 2000;
+/**
+ * 自分たちの通信が User-Agent に入れる目印 (正規表現) と、メールに書く説明。
+ * 自分で名乗りを決められるものは `ippoan-` で始める (ippoan-ci・ippoan-auth-check・ippoan-verify)。
+ * 誰でも名乗れるので、通知から除外はせず、別の表に分けるだけにする。
+ */
+const TEST_AGENTS = 'GitHub-Hookshot|ippoan-|cloudflare-access|auth-client';
 
 /**
  * Workers Observability へのクエリ。WAF を通った国外からのアクセスを、業者・host・status 別に数える。
- * paths = true は成功 (2xx) だけをパス別に数える (404 まで入れると探られたパスの種類で上限に届く)。
+ * 'paths' は成功 (2xx) だけをパス別に数える (404 まで入れると探られたパスの種類で上限に届く)。
+ * 'tests' は、自分たちの GitHub とテストの目印を名乗る分だけを、status・パス別に数える。
  */
-export function passedQuery(start: Date, end: Date, paths: boolean): unknown {
+export function passedQuery(start: Date, end: Date, kind: 'all' | 'paths' | 'tests'): unknown {
+	const paths = kind !== 'all';
 	const str = (key: string) => ({ type: 'string', value: `$workers.event.request.cf.${key}` });
 	return {
-		queryId: paths ? 'security-notification-passed-paths' : 'security-notification-passed',
+		queryId: `security-notification-passed-${kind}`,
 		view: 'calculations',
 		dry: true,
 		timeframe: { from: start.getTime(), to: end.getTime() },
@@ -96,7 +104,8 @@ export function passedQuery(start: Date, end: Date, paths: boolean): unknown {
 			filters: [
 				{ key: '$metadata.origin', operation: 'eq', type: 'string', value: 'fetch' },
 				{ key: '$workers.event.request.cf.country', operation: 'neq', type: 'string', value: HOME_COUNTRY },
-				...(paths
+				...(kind === 'tests' ? [{ key: '$workers.event.request.headers.user-agent', operation: 'regex', type: 'string', value: TEST_AGENTS }] : []),
+				...(kind === 'paths'
 					? [
 						{ key: '$workers.event.response.status', operation: 'gte', type: 'number', value: 200 },
 						{ key: '$workers.event.response.status', operation: 'lt', type: 'number', value: 300 },
@@ -203,11 +212,17 @@ export interface PassedSummary {
 	/** 成功 → 件数の多い順。 */
 	rows: PassedResponse[];
 	own: Array<{ name: string; count: number }>;
+	/** 自分たちの通信を名乗る分。rows には含まない。 */
+	tests: PassedResponse[];
 }
 
 /** User-Agent を表に載せる長さにする (「GitHub-Hookshot/61a610f」→「GitHub-Hookshot」)。 */
 function agentName(agent: string): string {
 	if (!agent) return '名乗り無し';
+	// ブラウザの User-Agent の末尾に足した目印 (playwright・自動ブラウザ) を先に見る
+	const mark = /ippoan-[a-z-]+/.exec(agent);
+	if (mark) return mark[0];
+	if (/HeadlessChrome/.test(agent)) return '自動ブラウザ';
 	if (/^Mozilla\//.test(agent)) return 'ブラウザ';
 	return agent.split(/[\/\s]/)[0].slice(0, 30);
 }
@@ -219,17 +234,10 @@ function responseKind(status: number): 'ok' | 'redirected' | 'denied' | 'notFoun
 	return status === 404 ? 'notFound' : 'other';
 }
 
-/** 通過した分を host と業者の組でまとめる。okPathRows は成功した分のパス別の行。 */
-export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): PassedSummary {
-	const own = new Map<string, number>();
+/** host と業者 (keyOf) の組でまとめ、成功 → 件数の多い順に並べる。pathRows はパスと名乗りの入った行。 */
+function groupPassed(all: PassedRow[], pathRows: PassedRow[], keyOf: (r: PassedRow) => string): PassedResponse[] {
 	const byKey = new Map<string, PassedResponse>();
-	const keyOf = (r: PassedRow) => `${r.host} ${r.name}`;
 	for (const r of all) {
-		const service = OWN_SERVICES.get(r.name);
-		if (service) {
-			own.set(service, (own.get(service) ?? 0) + r.count);
-			continue;
-		}
 		let p = byKey.get(keyOf(r));
 		if (!p) {
 			p = { host: r.host, name: r.name, countries: [], ok: 0, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: [], agents: [] };
@@ -238,16 +246,16 @@ export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): Pass
 		p[responseKind(r.status)] += r.count;
 		if (!p.countries.includes(r.country)) p.countries.push(r.country);
 	}
-	for (const r of okPathRows) {
+	const add = <K extends string>(list: Array<Record<K, string> & { count: number }>, key: K, value: string, count: number) => {
+		const known = list.find((x) => x[key] === value);
+		if (known) known.count += count;
+		else list.push({ [key]: value, count } as Record<K, string> & { count: number });
+	};
+	for (const r of pathRows) {
 		const p = byKey.get(keyOf(r));
 		if (!p) continue;
-		const known = p.okPaths.find((o) => o.path === r.trigger);
-		if (known) known.count += r.count;
-		else p.okPaths.push({ path: r.trigger, count: r.count });
-		const name = agentName(r.agent);
-		const agent = p.agents.find((a) => a.name === name);
-		if (agent) agent.count += r.count;
-		else p.agents.push({ name, count: r.count });
+		if (responseKind(r.status) === 'ok') add(p.okPaths, 'path', r.trigger, r.count);
+		add(p.agents, 'name', agentName(r.agent), r.count);
 	}
 	const total = (p: PassedResponse) => p.ok + p.redirected + p.denied + p.notFound + p.other;
 	const rows = Array.from(byKey.values()).sort((a, b) => b.ok - a.ok || total(b) - total(a));
@@ -255,7 +263,42 @@ export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[]): Pass
 		p.okPaths.sort((a, b) => b.count - a.count);
 		p.agents.sort((a, b) => b.count - a.count);
 	}
-	return { rows, own: Array.from(own, ([name, count]) => ({ name, count })) };
+	return rows;
+}
+
+/** 行から、同じ組み合わせ (keyOf) の分を差し引く。0 件以下になった行は落とす。 */
+function subtract(rows: PassedRow[], minus: PassedRow[], keyOf: (r: PassedRow) => string): PassedRow[] {
+	const left = new Map<string, number>();
+	for (const m of minus) left.set(keyOf(m), (left.get(keyOf(m)) ?? 0) + m.count);
+	return rows.flatMap((r) => {
+		const n = Math.min(left.get(keyOf(r)) ?? 0, r.count);
+		if (n === 0) return [r];
+		left.set(keyOf(r), left.get(keyOf(r))! - n);
+		return r.count > n ? [{ ...r, count: r.count - n }] : [];
+	});
+}
+
+/**
+ * 通過した分を、見知らぬ相手 (rows)・自分たちの GitHub とテスト (tests)・自分のサービス (own) に分ける。
+ * okPathRows は成功した分、testRows は目印を名乗る分の、パス別の行。
+ */
+export function summarizePassed(all: PassedRow[], okPathRows: PassedRow[], testRows: PassedRow[] = []): PassedSummary {
+	const own = new Map<string, number>();
+	const others: PassedRow[] = [];
+	const statusKey = (r: PassedRow) => `${r.host} ${r.name} ${r.country} ${r.status}`;
+	for (const r of subtract(all, testRows, statusKey)) {
+		const service = OWN_SERVICES.get(r.name);
+		if (service) own.set(service, (own.get(service) ?? 0) + r.count);
+		else others.push(r);
+	}
+	const pathKey = (r: PassedRow) => `${statusKey(r)} ${r.trigger} ${r.agent}`;
+	const byHostAndName = (r: PassedRow) => `${r.host} ${r.name}`;
+	return {
+		rows: groupPassed(others, subtract(okPathRows, testRows, pathKey), byHostAndName),
+		// どの回線から来たかは毎回変わるので、テストは host と名乗りでまとめる
+		tests: groupPassed(testRows, testRows, (r) => `${r.host} ${agentName(r.agent)}`),
+		own: Array.from(own, ([name, count]) => ({ name, count })),
+	};
 }
 
 /** email の表。escape は呼び出し側の escapeHtml を注入。 */
@@ -268,18 +311,28 @@ export function renderPassedHtml(summary: PassedSummary | null, escape: (s: stri
 		if (p.okPaths.length > PATHS_PER_ROW) shown.push(`ほか ${p.okPaths.length - PATHS_PER_ROW} 種類`);
 		return shown.join(', ');
 	};
-	const rows = summary.rows.slice(0, RESPONSES_LIMIT).map((p) =>
-		`<tr>${[p.host, `${p.name} (${p.countries.join(', ')})`, p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p), p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ')].map(cell).join('')}</tr>`,
-	).join('');
-	const rest = summary.rows.length > RESPONSES_LIMIT ? `<p>ほか ${summary.rows.length - RESPONSES_LIMIT} 組</p>` : '';
+	const agents = (p: PassedResponse) => p.agents.slice(0, PATHS_PER_ROW).map((a) => a.name).join(', ');
+	const table = (list: PassedResponse[], who: string, whoOf: (p: PassedResponse) => string, extra?: string) => {
+		const rows = list.slice(0, RESPONSES_LIMIT).map((p) => {
+			const cells = [p.host, whoOf(p), p.ok, p.redirected, p.denied, p.notFound, p.other, paths(p)];
+			return `<tr>${(extra ? [...cells, agents(p)] : cells).map(cell).join('')}</tr>`;
+		}).join('');
+		const rest = list.length > RESPONSES_LIMIT ? `<p>ほか ${list.length - RESPONSES_LIMIT} 組</p>` : '';
+		return `<table border="1" cellpadding="4" style="border-collapse: collapse;">
+<tr><th>host</th><th>${who}</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th>${extra ? `<th>${extra}</th>` : ''}</tr>
+${rows}
+</table>${rest}`;
+	};
 	const own = summary.own.length > 0
 		? `<p>表から除いた自分のサービス: ${escape(summary.own.map((o) => `${o.name} ${o.count} 件`).join(', '))}</p>`
 		: '';
+	const tests = summary.tests.length > 0
+		? `<h3>🏠 自分たちの通信 (GitHub・テスト・ログイン)</h3>
+<p>目印を名乗った分です: GitHub-Hookshot = GitHub の webhook、ippoan-ci = CI の報告と画面テスト、ippoan-auth-check = 認証テスト (「認証で拒否」になるのが正常)、ippoan-verify = Claude の画面確認、cloudflare-access = CF Access のログイン、auth-client = 自分たちの Worker どうし。名乗りは自己申告なので、見覚えのないパスの成功があれば疑ってください。</p>
+${table(summary.tests, '名乗り', agents)}`
+		: '';
 	return `${title}
-<p>WAF で止まらず Worker まで届いた分です。「成功」は中身を返した件数なので、見覚えのないパスが無いかを見ます。ログ保存が off の Worker の分は出ません。</p>
-<p>Microsoft・Amazon には、自分たちの GitHub の通信 (webhook・GitHub Actions) が含まれます。「名乗り」は相手の自己申告 (User-Agent) で、GitHub-Hookshot = GitHub の webhook、ippoan-auth-check = 認証テストです。</p>
-<table border="1" cellpadding="4" style="border-collapse: collapse;">
-<tr><th>host</th><th>業者 (国)</th><th>成功</th><th>転送</th><th>認証で拒否</th><th>無し (404)</th><th>その他</th><th>成功したパス</th><th>名乗り</th></tr>
-${rows}
-</table>${rest}${own}`;
+<p>WAF で止まらず Worker まで届いた分です。「成功」は中身を返した件数なので、見覚えのないパスが無いかを見ます。「名乗り」は相手の自己申告 (User-Agent) です。ログ保存が off の Worker の分は出ません。</p>
+${table(summary.rows, '業者 (国)', (p) => `${p.name} (${p.countries.join(', ')})`, '名乗り')}${own}
+${tests}`;
 }

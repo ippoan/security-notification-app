@@ -311,21 +311,21 @@ export class NotificationManager extends DurableObject<Env> {
 		try {
 			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
 			const apiToken = await readApiToken(this.env);
-			const run = async (paths: boolean) => {
+			const run = async (kind: 'all' | 'paths' | 'tests') => {
 				const response = await fetch(
 					`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/observability/telemetry/query`,
 					{
 						method: 'POST',
 						headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
-						body: JSON.stringify(passedQuery(startTime, endTime, paths)),
+						body: JSON.stringify(passedQuery(startTime, endTime, kind)),
 						signal: AbortSignal.timeout(30000),
 					},
 				);
 				if (!response.ok) throw new Error(`Observability API error: ${response.status}`);
 				return parsePassed(await response.json());
 			};
-			const [rows, okPathRows] = await Promise.all([run(false), run(true)]);
-			return { summary: summarizePassed(rows, okPathRows), notFound: rows.filter((r) => r.status === 404) };
+			const [rows, okPathRows, testRows] = await Promise.all([run('all'), run('paths'), run('tests')]);
+			return { summary: summarizePassed(rows, okPathRows, testRows), notFound: rows.filter((r) => r.status === 404) };
 		} catch (error) {
 			console.error('Failed to fetch networks from Workers Observability:', error);
 			return null;

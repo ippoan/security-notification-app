@@ -79,13 +79,16 @@ async function statusOf(host: string, route: string, bad: boolean, { badKey }: A
 	}
 }
 
+/** Worker に届いた分すべて。テストの目印は誰でも名乗れるので、認証の確認では区別しない。 */
+const reached = (passed: PassedSummary) => [...passed.rows, ...passed.tests];
+
 /**
  * 閉じた host か。閉じた後も、IP を覚えているスキャナーが名前を付けて送ってくるので、WAF の記録には残り続ける。
  * DNS に名前が無くても Worker の route が残っていれば届くので、Worker に届いた記録が無いことも条件にする。
  * 名前を引けなかった (障害など) ときは false = 判断しない。
  */
 async function isClosed(host: string, passed: PassedSummary, fetcher: Fetcher): Promise<boolean> {
-	if (passed.rows.some((r) => r.host.replace(/:\d+$/, '') === host)) return false;
+	if (reached(passed).some((r) => r.host.replace(/:\d+$/, '') === host)) return false;
 	try {
 		const answers = await Promise.all(['A', 'AAAA'].map(async (type) => {
 			const res = await fetcher(`https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`, {
@@ -145,7 +148,7 @@ export async function runAuthChecks(
 			return;
 		}
 		const known = new Set(routes.map(triggerOf));
-		const answered = passed.rows.filter((r) => r.host.replace(/:\d+$/, '') === host).flatMap((r) => r.okPaths.map((o) => o.path));
+		const answered = reached(passed).filter((r) => r.host.replace(/:\d+$/, '') === host).flatMap((r) => r.okPaths.map((o) => o.path));
 		h.unchecked.push(...new Set(answered.filter((p) => !known.has(p))));
 	}));
 	return byHost;
