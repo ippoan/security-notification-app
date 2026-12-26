@@ -71,6 +71,8 @@ Slack endpoint へ通知する単一 Worker。
 - **email 本文は上位 20 件で truncate される** (`src/index.ts` の `events.slice(0, 20)` + `... and N more events`)。154 件検出のうち特定 host の全件 (例: 9件+9件) を見たい時、email 本文だけでは足りない。下の「通知メールのトリアージ手順」を使う。
 - **「済み」は CF Access の実設定に追従する**: token に `Access: Apps and Policies Read` が要る。`*` は `.` をまたがない (`*-staging.ippoan.org` は `alarm.notify-staging.ippoan.org` を守らない)。より具体的な host の app が勝ち、bypass + everyone の app は「公開」、path だけの app は数えない。一覧を取れなかった回だけ `ACCESS_GATED_PATTERNS` (手書き) で分類し、通知に「一覧を取れなかった」と出る = token の権限を見る signal。
 
+> 1 週間分をまとめて見て対処の要否を決めるのは `weekly-security-review` skill。
+
 ## 通知メールのトリアージ手順 (2026-07-05 実施、再現用)
 
 「⚠️ 要 CF Access 検討」に挙がった host の全イベントを確認し、必要なら
