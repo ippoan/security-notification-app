@@ -176,6 +176,41 @@ describe('daily totals come from the aggregate query', () => {
 		expect(blocks).not.toContain(hostingRule);
 	});
 
+	it('judges the successes with the route list and CF Access, end to end', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-verdicts'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'vsl', type: 'slack', url: 'https://hook.example/vsl' }));
+		await stub.addEndpoint(createTestEndpoint({ id: 'vwh', type: 'webhook', url: 'https://hook.example/vwh' }));
+		const calls: { url: string; body: any }[] = [];
+		const success = (host: string, trigger: string) => ({
+			value: 2,
+			groups: Object.entries({
+				'$workers.event.request.cf.asn': 1, '$workers.event.request.cf.asOrganization': 'X', '$workers.event.request.cf.country': 'US',
+				'$workers.event.request.headers.host': host, '$workers.event.response.status': 200, '$metadata.trigger': trigger,
+			}).map(([key, value]) => ({ key, value })),
+		});
+		(global.fetch as any) = vi.fn(async (url: string, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(init.body as string) : undefined;
+			calls.push({ url, body });
+			if (url.includes('raw.githubusercontent.com')) return Response.json({
+				hosts: { prod: { auth: 'auth.x.org' } }, badKey: { headers: {}, wsProtocol: '', body: { id: '' } }, refuse: {}, public: { auth: ['GET /login'] },
+			});
+			if (url.includes('/access/apps')) return Response.json({ result: [{ type: 'self_hosted', self_hosted_domains: ['gated.x.org'], policies: [] }] });
+			if (url.includes('/telemetry/query')) {
+				const rows = body.queryId.endsWith('-tests') ? [] : [success('auth.x.org', 'GET /login'), success('gated.x.org', 'GET /'), success('auth.x.org', 'GET /leak')];
+				return Response.json({ result: { calculations: [{ aggregates: rows }] } });
+			}
+			return Response.json({ data: { viewer: { zones: [{ firewallEventsAdaptive: [detail('v', '2026-12-14T20:00:00Z', 'alc.ippoan.org')], count_block: [{ count: 1 }] }] } } });
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const { verdicts } = calls.find((c) => c.url === 'https://hook.example/vwh')!.body;
+		expect(verdicts.attention.map((p: any) => [p.host, p.okPaths])).toEqual([['auth.x.org', [{ path: 'GET /leak', count: 2 }]]]);
+		expect(verdicts.settled.map((p: any) => [p.host, p.reasons])).toEqual([['auth.x.org', ['誰でも使ってよい口']], ['gated.x.org', ['CF Access を通った']]]);
+		const texts = calls.find((c) => c.url === 'https://hook.example/vsl')!.body.blocks.map((b: any) => b.text?.text ?? '');
+		expect(texts.find((t: string) => t.includes('中身を返した応答'))).toContain('auth.x.org ← X: GET /leak (2)');
+	});
+
 	it('puts a closed host in its own section', async () => {
 		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-closed'));
 		await stub.addEndpoint(createTestEndpoint({ id: 'csl', type: 'slack', url: 'https://hook.example/csl' }));

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { runAuthChecks, type AuthChecksConfig } from '../src/auth-checks';
+import { loadAuthChecks, runAuthChecks, type AuthChecksConfig } from '../src/auth-checks';
 import type { PassedSummary } from '../src/networks';
 
 const config: AuthChecksConfig = {
@@ -22,7 +22,7 @@ describe('auth checks', () => {
 	it('verifies the listed routes of the given hosts, and marks its requests', async () => {
 		const f = fetcher(() => 401);
 		// 確認済みの口の 200 は、正しい鍵を持つ相手だったと言える
-		const r = await runAuthChecks(HOSTS, passed('POST /x', 'GET /y'), f);
+		const r = await runAuthChecks(HOSTS, passed('POST /x', 'GET /y'), config, f);
 		expect([...r]).toEqual([['bus-staging', { verified: ['POST /x?q=1', 'WS /y'], failed: [], unchecked: [] }]]);
 		const probes = f.mock.calls.filter(([url]) => url.startsWith('https://bus'));
 		expect(probes.map(([url, i]) => `${i!.method} ${url}`)).toEqual([
@@ -38,24 +38,24 @@ describe('auth checks', () => {
 
 	it('does not take 404, 403, 302, or an accepted bad key as a refusal', async () => {
 		for (const n of [404, 403, 302]) {
-			expect((await runAuthChecks(HOSTS, passed(), fetcher(() => n))).get('bus-staging')!.verified).toEqual([]);
+			expect((await runAuthChecks(HOSTS, passed(), config, fetcher(() => n))).get('bus-staging')!.verified).toEqual([]);
 		}
-		const r = await runAuthChecks(HOSTS, passed(), fetcher((bad) => (bad ? 200 : 401)));
+		const r = await runAuthChecks(HOSTS, passed(), config, fetcher((bad) => (bad ? 200 : 401)));
 		expect(r.get('bus-staging')!.failed[0]).toBe('POST /x?q=1 (鍵なし 401 / 偽の鍵 200)');
-		expect((await runAuthChecks(HOSTS, passed(), fetcher((bad) => (bad ? 401 : 400)))).get('bus-staging')!.failed).toEqual([]);
+		expect((await runAuthChecks(HOSTS, passed(), config, fetcher((bad) => (bad ? 401 : 400)))).get('bus-staging')!.failed).toEqual([]);
 	});
 
 	it('reports unregistered successes, missing logs, unreachable hosts, and a host without routes', async () => {
 		const ok = fetcher(() => 401);
-		expect((await runAuthChecks(HOSTS, passed('GET /z', 'GET /z'), ok)).get('bus-staging')!.unchecked).toEqual(['GET /z']);
-		expect((await runAuthChecks(HOSTS, null, ok)).get('bus-staging')!.unchecked).toHaveLength(1);
-		const down = await runAuthChecks(HOSTS, passed(), fetcher(() => { throw new Error('down'); }));
+		expect((await runAuthChecks(HOSTS, passed('GET /z', 'GET /z'), config, ok)).get('bus-staging')!.unchecked).toEqual(['GET /z']);
+		expect((await runAuthChecks(HOSTS, null, config, ok)).get('bus-staging')!.unchecked).toHaveLength(1);
+		const down = await runAuthChecks(HOSTS, passed(), config, fetcher(() => { throw new Error('down'); }));
 		expect(down.get('bus-staging')!.failed[0]).toContain('鍵なし 0');
-		expect((await runAuthChecks(['empty-staging'], passed(), ok)).size).toBe(0);
+		expect((await runAuthChecks(['empty-staging'], passed(), config, ok)).size).toBe(0);
 	});
 
 	it('marks a host closed only when DNS has no record and nothing reached a Worker', async () => {
-		const run = (dns: (url: string) => unknown, p: PassedSummary | null = { rows: [], own: [], tests: [] }) => runAuthChecks(['gone', 'bus-staging'], p, fetcher(() => 401, undefined, dns));
+		const run = (dns: (url: string) => unknown, p: PassedSummary | null = { rows: [], own: [], tests: [] }) => runAuthChecks(['gone', 'bus-staging'], p, config, fetcher(() => 401, undefined, dns));
 		const gone = (answer: unknown) => (url: string) => (url.includes('name=gone&') ? answer : FOUND);
 		for (const answer of [{ Status: 3 }, { Status: 0 }]) {
 			const r = await run(gone(answer));
@@ -75,16 +75,26 @@ describe('auth checks', () => {
 		expect((await run(gone({ Status: 3 }), reached)).has('gone')).toBe(false);
 	});
 
-	it('verifies nothing when the shared list is unavailable or malformed', async () => {
+	it('merges the routes of services that share a host, and tests a wildcard with one path', async () => {
+		const shared = { ...config, hosts: { prod: { bus: 'bus-staging', more: 'bus-staging' } }, refuse: { bus: ['GET /a'], more: ['GET /b/*'] } };
+		const f = fetcher(() => 401);
+		const r = await runAuthChecks(['bus-staging'], passed('GET /b/c', 'GET /z'), shared, f);
+		expect(r.get('bus-staging')).toEqual({ verified: ['GET /a', 'GET /b/*'], failed: [], unchecked: ['GET /z'] });
+		expect(f.mock.calls.map(([url]) => url)).toContain('https://bus-staging/b/auth-check');
+	});
+
+	it('reads the shared list, and returns null when it is unavailable or malformed', async () => {
+		expect(await loadAuthChecks(fetcher(() => 401))).toEqual(config);
 		for (const list of [() => new Response('404: Not Found', { status: 404 }), () => Response.json({ data: {} }), () => Response.json({ ...config, badKey: {} })]) {
-			expect((await runAuthChecks(HOSTS, passed(), fetcher(() => 401, list))).size).toBe(0);
+			expect(await loadAuthChecks(fetcher(() => 401, list))).toBeNull();
 		}
+		expect((await runAuthChecks(HOSTS, passed(), null, fetcher(() => 401))).size).toBe(0);
 	});
 
 	it('uses the global fetch by default', async () => {
 		const original = global.fetch;
 		(global.fetch as any) = fetcher(() => 401);
-		const r = await runAuthChecks(HOSTS, passed());
+		const r = await runAuthChecks(HOSTS, passed(), await loadAuthChecks());
 		global.fetch = original;
 		expect(r.get('bus-staging')!.failed).toEqual([]);
 	});

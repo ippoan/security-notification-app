@@ -26,12 +26,14 @@ import {
 	type AccessApp,
 	type AccessRule,
 } from "./classify";
-import { runAuthChecks, type HostAuth } from "./auth-checks";
+import { loadAuthChecks, runAuthChecks, type HostAuth } from "./auth-checks";
+import { accessPathRules, judgePassed, verdictSubjectSuffix, type AccessPathRule, type PassedVerdicts } from "./verdicts";
 import {
 	parsePassed,
 	passedQuery,
 	renderNetworksHtml,
 	renderPassedHtml,
+	renderSettledPassedHtml,
 	summarizeNetworks,
 	summarizePassed,
 	type NetworkRow,
@@ -115,6 +117,8 @@ interface EventStats {
 	hostRowsTruncated: boolean;
 	/** CF Access の実設定。null = 取れなかった (手書きの一覧で分類)、無し = 取りに行かない経路。 */
 	access?: AccessRule[] | null;
+	/** 通過した応答の判定。無し = 口の一覧か Worker のログを取れず、判定していない。 */
+	verdicts?: PassedVerdicts;
 }
 
 const ACCESS_FALLBACK_NOTE = '※ CF Access の一覧を取れなかったため、手書きの一覧 (ACCESS_GATED_PATTERNS) で分類しています。';
@@ -208,13 +212,16 @@ export class NotificationManager extends DurableObject<Env> {
 			
 			// Send all unprocessed events in a single batch
 			if (unprocessedEvents.length > 0) {
-				stats.access = await this.fetchAccessRules();
+				const access = await this.fetchAccessRules();
+				stats.access = access && access.hosts;
 				const passed = await this.fetchPassed(oneDayAgo, now);
 				stats.passed = passed && passed.summary;
 				stats.passedNetworks = passed && passed.notFound;
 				const summary = this.classify(stats);
 				// 判断が要る host の口だけをたたく (Access 済み・公開の host には送らない)
-				stats.auth = await runAuthChecks(hostsToProtect(summary).hosts.map((h) => h.host), stats.passed);
+				const authChecks = await loadAuthChecks();
+				stats.auth = await runAuthChecks(hostsToProtect(summary).hosts.map((h) => h.host), stats.passed, authChecks);
+				if (stats.passed && authChecks) stats.verdicts = judgePassed(stats.passed, authChecks, access?.paths ?? []);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
 				// query 可能。email を開かなくても CCoW セッションから
@@ -228,6 +235,7 @@ export class NotificationManager extends DurableObject<Env> {
 					networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []).slice(0, 30),
 					passed: stats.passed?.rows.slice(0, 50) ?? null,
 					auth: Object.fromEntries(stats.auth),
+					attention: stats.verdicts?.attention ?? null,
 					range: { start: stats.start, end: stats.end },
 					count: unprocessedEvents.length,
 					actionable: summary.actionableCount,
@@ -277,7 +285,7 @@ export class NotificationManager extends DurableObject<Env> {
 	 * CF Access の app の一覧を取る (token に Access: Apps and Policies Read が要る)。
 	 * 分類のためだけの値なので、取れなくても通知は止めない (null)。
 	 */
-	private async fetchAccessRules(): Promise<AccessRule[] | null> {
+	private async fetchAccessRules(): Promise<{ hosts: AccessRule[]; paths: AccessPathRule[] } | null> {
 		try {
 			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
 			const apiToken = await readApiToken(this.env);
@@ -294,7 +302,7 @@ export class NotificationManager extends DurableObject<Env> {
 				apps.push(...body.result);
 				totalPages = body.result_info?.total_pages ?? 1;
 			}
-			return accessRulesFromApps(apps);
+			return { hosts: accessRulesFromApps(apps), paths: accessPathRules(apps) };
 		} catch (error) {
 			console.error('Failed to fetch CF Access apps:', error);
 			return null;
@@ -607,6 +615,7 @@ export class NotificationManager extends DurableObject<Env> {
 				rules: summarizeRules(stats.ruleRows),
 				networks: summarizeNetworks(stats.passedNetworks ?? null, stats.blockedNetworks ?? []),
 				passed: stats.passed ?? null,
+				verdicts: stats.verdicts ?? null,
 				range: { start: stats.start, end: stats.end },
 				classification: {
 					actionable: summary.actionableCount,
@@ -679,6 +688,14 @@ export class NotificationManager extends DurableObject<Env> {
 			});
 		}
 
+		if (stats.verdicts) {
+			const lines = stats.verdicts.attention.map((p) => `• ${p.host} ← ${p.name}: ${p.okPaths.slice(0, 5).map((o) => `${o.path} (${o.count})`).join(', ')}`);
+			blocks.push({
+				type: 'section',
+				text: { type: 'mrkdwn', text: `*🚪 WAF を通って中身を返した応答:*\n${lines.length > 0 ? `🔴 確認が要る\n${lines.join('\n')}` : '✅ 問題なし'}`.slice(0, 3000) }
+			});
+		}
+
 		for (const { title, lines } of settledSections(hostsToProtect(summary, stats.auth))) {
 			blocks.push({
 				type: 'section',
@@ -742,7 +759,7 @@ export class NotificationManager extends DurableObject<Env> {
 		const summaryText = actionSummaryText(stats.byAction);
 		const summary = this.classify(stats);
 		const protect = hostsToProtect(summary, stats.auth);
-		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(protect)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
+		const subject = `[CF Security] ${stats.total} events detected (${summaryText})${classificationSubjectSuffix(protect)}${verdictSubjectSuffix(stats.verdicts)}${geoSubjectSuffix(geo)}${hostingSubjectSuffix(hosting)}`;
 
 		const geoHtml = geo.total > 0
 			? `<h2>🌏 海外からのアクセス拒否: ${geo.total} 件</h2>
@@ -776,7 +793,7 @@ ${renderEventTable(hostingEvents, hosting.total)}`
 <h2>🛡 守るか決める host</h2>
 <ul>${renderProtectLines(protect).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${stats.access === null ? `<p>${ACCESS_FALLBACK_NOTE}</p>` : ''}
-${stats.passed === undefined ? '' : renderPassedHtml(stats.passed, escapeHtml)}
+${stats.passed === undefined ? '' : renderPassedHtml(stats.passed, stats.verdicts, escapeHtml)}
 <h2>🚨 ${stats.total} Cloudflare Security Events</h2>
 <p><b>Summary:</b> ${escapeHtml(summaryText)}</p>
 <p><b>Time range (JST):</b> ${escapeHtml(formatJst(stats.start))} - ${escapeHtml(formatJst(stats.end))}</p>
@@ -789,6 +806,7 @@ ${renderEventTable(events, stats.total)}
 ${geoHtml}
 ${hostingHtml}
 ${settledHtml}
+${stats.passed ? renderSettledPassedHtml(stats.passed, stats.verdicts, escapeHtml) : ''}
 ${renderClassificationHtml(summary, escapeHtml)}
 </body></html>`;
 

@@ -8,6 +8,7 @@
 // 口を足すときはそちらに 1 行足す。ここには口を書かない。
 
 import type { PassedSummary } from './networks';
+import { routeMatches } from './verdicts';
 
 const CONFIG_URL = 'https://raw.githubusercontent.com/ippoan/auth-worker/main/scripts/auth-checks.json';
 
@@ -17,6 +18,10 @@ export interface AuthChecksConfig {
 	badKey: { headers: Record<string, string>; wsProtocol: string; body: { id: string } & Record<string, unknown> };
 	/** service → 「METHOD /path」(WebSocket は「WS /path」)。 */
 	refuse: Record<string, string[]>;
+	/** WAF が国外を止めるので、CI でなく国内の PC から確かめる口。 */
+	refuseFromJapan?: Record<string, string[]>;
+	/** 鍵なしで使えるのが仕様の口。service「*」はどの host にも効く。 */
+	public?: Record<string, string[]>;
 }
 
 export interface HostAuth {
@@ -43,11 +48,10 @@ function forgedJwt(tenantId: string): string {
 	].join('.');
 }
 
-/** ログの trigger と同じ「METHOD /path」(query は付かない。WebSocket は GET)。 */
-const triggerOf = (route: string) => route.replace(/^WS /, 'GET ').replace(/\?.*$/, '');
-
 async function statusOf(host: string, route: string, bad: boolean, { badKey }: AuthChecksConfig, fetcher: Fetcher): Promise<number> {
-	const [kind, path] = route.split(' ');
+	const [kind, pattern] = route.split(' ');
+	// 末尾の * は「その下すべて」。1 つだけ選んで送る
+	const path = pattern.replace(/\*$/, 'auth-check');
 	const ws = kind === 'WS';
 	const forge = (v: string) => v.replaceAll('{forgedJwt}', forgedJwt(badKey.body.id));
 	const headers: Record<string, string> = {
@@ -103,13 +107,28 @@ async function isClosed(host: string, passed: PassedSummary, fetcher: Fetcher): 
 	}
 }
 
+/** 口の一覧を読む。取れない・形が違うときは null (通知は止めない)。 */
+export async function loadAuthChecks(fetcher: Fetcher = (url, init) => fetch(url, init)): Promise<AuthChecksConfig | null> {
+	try {
+		const res = await fetcher(CONFIG_URL, { signal: AbortSignal.timeout(10000) });
+		const config = await res.json() as AuthChecksConfig;
+		// 使う欄がそろっているかをここで見る
+		if (!config.hosts || !config.refuse || !config.badKey?.body || !config.badKey.headers) throw new Error(`unexpected shape (HTTP ${res.status})`);
+		return config;
+	} catch (error) {
+		console.error('Failed to read auth-checks.json:', error);
+		return null;
+	}
+}
+
 /**
  * 閉じた host を見分け、残りのうち一覧に載っている host の口をたたいて、host ごとにまとめる。
- * 一覧を取れなければ、口はどれも未確認のまま。
+ * 一覧 (config) が無ければ、口はどれも未確認のまま。
  * passed が無いと、2xx を返した口を照合できないので、その旨を残す。
  */
 export async function runAuthChecks(
-	hosts: Iterable<string>, passed: PassedSummary | null, fetcher: Fetcher = (url, init) => fetch(url, init),
+	hosts: Iterable<string>, passed: PassedSummary | null, config: AuthChecksConfig | null,
+	fetcher: Fetcher = (url, init) => fetch(url, init),
 ): Promise<Map<string, HostAuth>> {
 	const byHost = new Map<string, HostAuth>();
 	const targets = new Set(hosts);
@@ -120,20 +139,15 @@ export async function runAuthChecks(
 			byHost.set(host, { verified: [], failed: [], unchecked: [], closed: true });
 		}));
 	}
-	let config: AuthChecksConfig;
-	try {
-		const res = await fetcher(CONFIG_URL, { signal: AbortSignal.timeout(10000) });
-		config = await res.json();
-		// 形が違うファイルで通知ごと止めない (使う欄がそろっているかをここで見る)
-		if (!config.hosts || !config.refuse || !config.badKey?.body || !config.badKey.headers) throw new Error(`unexpected shape (HTTP ${res.status})`);
-	} catch (error) {
-		console.error('Failed to read auth-checks.json:', error);
-		return byHost;
-	}
-	const listed = Object.values(config.hosts).flatMap((services) => Object.entries(services)).filter(([, host]) => targets.has(host));
-	await Promise.all(listed.map(async ([service, host]) => {
+	if (!config) return byHost;
+	// 1 つの host が複数の service に載ることがあるので、host ごとに口をまとめる
+	const routesOf = new Map<string, string[]>();
+	for (const [service, host] of Object.values(config.hosts).flatMap((services) => Object.entries(services))) {
 		const routes = config.refuse[service] ?? [];
-		if (routes.length === 0) return; // 口が載っていない host は未確認のまま
+		// 口が載っていない host は未確認のまま
+		if (targets.has(host) && routes.length > 0) routesOf.set(host, [...(routesOf.get(host) ?? []), ...routes]);
+	}
+	await Promise.all(Array.from(routesOf, async ([host, routes]) => {
 		const h: HostAuth = { verified: [], failed: [], unchecked: [] };
 		byHost.set(host, h);
 		// 同じ host へ一度に送りすぎないよう、1 口ずつ順に
@@ -147,9 +161,8 @@ export async function runAuthChecks(
 			h.unchecked.push('Worker のログを取れず、成功した口を照合できない');
 			return;
 		}
-		const known = new Set(routes.map(triggerOf));
 		const answered = reached(passed).filter((r) => r.host.replace(/:\d+$/, '') === host).flatMap((r) => r.okPaths.map((o) => o.path));
-		h.unchecked.push(...new Set(answered.filter((p) => !known.has(p))));
+		h.unchecked.push(...new Set(answered.filter((p) => !routes.some((route) => routeMatches(route, p)))));
 	}));
 	return byHost;
 }
