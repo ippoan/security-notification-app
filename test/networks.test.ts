@@ -50,7 +50,7 @@ describe('networks', () => {
 		const [open, blocked] = html.split('🚫 網ごと遮断中の業者');
 		expect(open).not.toContain('TECHOFF');
 		expect(open).toContain('まだ止めていない</td>');
-		expect(blocked).toContain('(13 網)');
+		expect(blocked).toContain(`(${BLOCKED_ASNS.size} 網)`);
 		expect(blocked.indexOf('TECHOFF')).toBeLessThan(blocked.indexOf('TechTies'));
 		expect(blocked).toContain('アクセスの無かった遮断中の網: AS216014');
 		const all = renderNetworksHtml(summarizeNetworks([], Array.from(BLOCKED_ASNS, (asn) => row(asn, 'x', 'NL', 1))), true, escape);
