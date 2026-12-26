@@ -23,7 +23,7 @@ export const BLOCKED_ASNS: ReadonlySet<number> = new Set([
 	4766, // Korea Telecom (韓国の一般回線も止まる)
 	29222, // Infomaniak
 	3356, // Lumen (Level 3)。記録では Palo Alto Networks のスキャナーと出る。米国の一般回線も止まる
-	58215, // DEDIK SERVICES (18450 とは別の網)
+	58215, 209413, // DEDIK SERVICES (18450 とは別の網)
 	213388, // IIC RAIL
 	9121, // Turk Telekom (トルコの一般回線も止まる)
 	44382, // White Label Services
