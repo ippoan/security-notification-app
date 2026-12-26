@@ -3,89 +3,119 @@
 // ログの件数では判断できない。404 は「その場所に何も無い」だけで断った証拠にならず、
 // 200 は相手が正しい鍵を持っていたのか、認証が抜けているのか区別できない。
 // そこで、認証のある口を鍵なしと偽の鍵でたたき、Worker が 401 を返すことを確かめる。
-// 401 以外 (WAF の 403・Access の 302 を含む) は「確かめられなかった」とする。
+//
+// 口の一覧と偽の鍵の中身は auth-worker の scripts/auth-checks.json が正 (CI の認証テストと同じファイル)。
+// 口を足すときはそちらに 1 行足す。ここには口を書かない。
 
 import type { PassedSummary } from './networks';
 
-export interface AuthCheck {
-	host: string;
-	/** ログの trigger と同じ「METHOD /path」。 */
-	trigger: string;
-	/** 毎回付けるヘッダー (認証の前に見られるもの)。 */
-	headers?: Record<string, string>;
-	/** 偽の鍵を入れるヘッダー。 */
-	badKey: Record<string, string>;
+const CONFIG_URL = 'https://raw.githubusercontent.com/ippoan/auth-worker/main/scripts/auth-checks.json';
+
+export interface AuthChecksConfig {
+	/** 環境 → service → host。 */
+	hosts: Record<string, Record<string, string>>;
+	badKey: { headers: Record<string, string>; wsProtocol: string; body: { id: string } & Record<string, unknown> };
+	/** service → 「METHOD /path」(WebSocket は「WS /path」)。 */
+	refuse: Record<string, string[]>;
 }
 
-const websocket = { Upgrade: 'websocket' };
-
-/** 形も期限も正しく、署名だけが偽の JWT。ただの文字列だと、署名を検査していなくても断られてしまう。 */
-const encode = (v: unknown) => btoa(JSON.stringify(v)).replace(/=+$/, '');
-const forgedJwt = [
-	encode({ alg: 'HS256', typ: 'JWT' }),
-	encode({ sub: 'auth-check', tenant_id: '00000000-0000-0000-0000-000000000000', iat: 1700000000, exp: 4102444800 }),
-	'A'.repeat(43),
-].join('.');
-
-/**
- * 認証のある口をすべて並べた host だけを載せる (1 つでも抜けると、抜けた口を見落とす)。
- * どれも認証で断られる前に書き込みが起きないことを、ソースで確かめてから足す。
- */
-export const AUTH_CHECKS: readonly AuthCheck[] = [
-	// nuxt-notify workers/realtime-bus/src/index.ts。口はこの 2 つだけで、ほかは 404
-	{ host: 'realtime.notify-staging.ippoan.org', trigger: 'POST /broadcast', badKey: { 'X-Broadcast-Secret': 'invalid' } },
-	{
-		host: 'realtime.notify-staging.ippoan.org', trigger: 'GET /subscribe', headers: websocket,
-		badKey: { 'Sec-WebSocket-Protocol': `bearer, ${forgedJwt}` },
-	},
-];
-
 export interface HostAuth {
-	/** 鍵なし・偽の鍵とも 401 だった口。 */
+	/** 鍵なし・偽の鍵とも断った口。 */
 	verified: string[];
-	/** 401 にならなかった口と、その応答。 */
+	/** 断らなかった口と、その応答。 */
 	failed: string[];
 	/** 今回 2xx を返したのに、確認の対象に入っていない口。 */
 	unchecked: string[];
 }
 
-type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
+type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 
-async function statusOf(check: AuthCheck, key: Record<string, string>, fetcher: Fetcher): Promise<number | string> {
-	const [method, path] = check.trigger.split(' ');
+const b64 = (v: unknown) => btoa(JSON.stringify(v)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/** 形も期限も正しく、署名だけが偽の JWT。ただの文字列だと、署名を検査していなくても断られてしまう。 */
+function forgedJwt(tenantId: string): string {
+	return [
+		b64({ alg: 'HS256', typ: 'JWT' }),
+		b64({ sub: 'auth-check', tenant_id: tenantId, iat: 1700000000, exp: 4102444800 }),
+		'A'.repeat(43),
+	].join('.');
+}
+
+/** ログの trigger と同じ「METHOD /path」(query は付かない。WebSocket は GET)。 */
+const triggerOf = (route: string) => route.replace(/^WS /, 'GET ').replace(/\?.*$/, '');
+
+async function statusOf(host: string, route: string, bad: boolean, { badKey }: AuthChecksConfig, fetcher: Fetcher): Promise<number> {
+	const [kind, path] = route.split(' ');
+	const ws = kind === 'WS';
+	const forge = (v: string) => v.replaceAll('{forgedJwt}', forgedJwt(badKey.body.id));
+	const headers: Record<string, string> = {
+		// Worker のログで、攻撃ではなくこのテストだと見分けるための目印
+		'User-Agent': 'ippoan-auth-check/1.0 (+https://github.com/ippoan/auth-worker)',
+		'X-Auth-Check': 'security-notification',
+		Origin: `https://${host}`,
+		'X-Alc-Proxy-Origin': `https://${host}`,
+		'X-GitHub-Event': 'ping',
+		'Content-Type': 'application/json',
+	};
+	if (ws) headers.Upgrade = 'websocket';
+	if (bad) {
+		for (const [k, v] of Object.entries(badKey.headers)) headers[k] = forge(v);
+		if (ws) headers['Sec-WebSocket-Protocol'] = forge(badKey.wsProtocol);
+	}
 	try {
-		const res = await fetcher(`https://${check.host}${path}`, {
-			method, headers: { ...check.headers, ...key }, redirect: 'manual', signal: AbortSignal.timeout(10000),
+		const res = await fetcher(`https://${host}${path}`, {
+			method: ws ? 'GET' : kind,
+			headers,
+			body: ws || kind === 'GET' ? undefined : JSON.stringify(bad ? badKey.body : {}),
+			redirect: 'manual',
+			signal: AbortSignal.timeout(10000),
 		});
 		await res.body?.cancel();
 		return res.status;
 	} catch {
-		return '応答なし';
+		return 0;
 	}
 }
 
-/** 登録した口をすべてたたき、host ごとにまとめる。passed が無いと成功した口を照合できないので、その旨を残す。 */
+/**
+ * hosts のうち一覧に載っている host の口をたたき、host ごとにまとめる。一覧を取れなければ空 (= どれも未確認)。
+ * passed が無いと、2xx を返した口を照合できないので、その旨を残す。
+ */
 export async function runAuthChecks(
-	passed: PassedSummary | null, checks: readonly AuthCheck[] = AUTH_CHECKS, fetcher: Fetcher = (url, init) => fetch(url, init),
+	hosts: Iterable<string>, passed: PassedSummary | null, fetcher: Fetcher = (url, init) => fetch(url, init),
 ): Promise<Map<string, HostAuth>> {
 	const byHost = new Map<string, HostAuth>();
-	const results = await Promise.all(checks.map(async (check) => ({
-		check, none: await statusOf(check, {}, fetcher), bad: await statusOf(check, check.badKey, fetcher),
-	})));
-	for (const { check, none, bad } of results) {
-		const h = byHost.get(check.host) ?? { verified: [], failed: [], unchecked: [] };
-		byHost.set(check.host, h);
-		if (none === 401 && bad === 401) h.verified.push(check.trigger);
-		else h.failed.push(`${check.trigger} (鍵なし ${none} / 偽の鍵 ${bad})`);
+	let config: AuthChecksConfig;
+	try {
+		const res = await fetcher(CONFIG_URL, { signal: AbortSignal.timeout(10000) });
+		config = await res.json();
+		// 形が違うファイルで通知ごと止めない (使う欄がそろっているかをここで見る)
+		if (!config.hosts || !config.refuse || !config.badKey?.body || !config.badKey.headers) throw new Error(`unexpected shape (HTTP ${res.status})`);
+	} catch (error) {
+		console.error('Failed to read auth-checks.json:', error);
+		return byHost;
 	}
-	for (const [host, h] of byHost) {
+	const targets = new Set(hosts);
+	const listed = Object.values(config.hosts).flatMap((services) => Object.entries(services)).filter(([, host]) => targets.has(host));
+	await Promise.all(listed.map(async ([service, host]) => {
+		const routes = config.refuse[service] ?? [];
+		if (routes.length === 0) return; // 口が載っていない host は未確認のまま
+		const h: HostAuth = { verified: [], failed: [], unchecked: [] };
+		byHost.set(host, h);
+		// 同じ host へ一度に送りすぎないよう、1 口ずつ順に
+		for (const route of routes) {
+			const none = await statusOf(host, route, false, config, fetcher);
+			const bad = await statusOf(host, route, true, config, fetcher);
+			if (bad === 401 && (none === 401 || none === 400)) h.verified.push(route);
+			else h.failed.push(`${route} (鍵なし ${none} / 偽の鍵 ${bad})`);
+		}
 		if (!passed) {
 			h.unchecked.push('Worker のログを取れず、成功した口を照合できない');
-			continue;
+			return;
 		}
-		const known = new Set(checks.filter((c) => c.host === host).map((c) => c.trigger));
+		const known = new Set(routes.map(triggerOf));
 		const answered = passed.rows.filter((r) => r.host.replace(/:\d+$/, '') === host).flatMap((r) => r.okPaths.map((o) => o.path));
 		h.unchecked.push(...new Set(answered.filter((p) => !known.has(p))));
-	}
+	}));
 	return byHost;
 }

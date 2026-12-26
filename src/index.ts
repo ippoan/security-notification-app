@@ -211,8 +211,9 @@ export class NotificationManager extends DurableObject<Env> {
 				const passed = await this.fetchPassed(oneDayAgo, now);
 				stats.passed = passed && passed.summary;
 				stats.passedNetworks = passed && passed.notFound;
-				stats.auth = await runAuthChecks(stats.passed);
 				const summary = this.classify(stats);
+				// 判断が要る host の口だけをたたく (Access 済み・公開の host には送らない)
+				stats.auth = await runAuthChecks(hostsToProtect(summary).hosts.map((h) => h.host), stats.passed);
 
 				// 構造化 log: Workers Observability から `event:` フィルタで
 				// query 可能。email を開かなくても CCoW セッションから
