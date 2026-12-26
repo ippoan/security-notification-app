@@ -8,6 +8,7 @@ import {
 	summarizeCounts,
 	classificationSubjectSuffix,
 	renderProtectLines,
+	hostsToProtect,
 	renderClassificationLines,
 	renderClassificationMrkdwn,
 	renderClassificationHtml,
@@ -154,8 +155,8 @@ describe('rendering helpers', () => {
 	const empty = summarize([]);
 
 	it('classificationSubjectSuffix shows actionable count, empty when none', () => {
-		expect(classificationSubjectSuffix(manyUnknown)).toBe(' ⚠️要対応 6 host');
-		expect(classificationSubjectSuffix(onlyGated)).toBe('');
+		expect(classificationSubjectSuffix(hostsToProtect(manyUnknown))).toBe(' ⚠️要対応 6 host');
+		expect(classificationSubjectSuffix(hostsToProtect(onlyGated))).toBe('');
 	});
 
 	it('leads with the hosts that need a decision, merging ports', () => {
@@ -165,12 +166,26 @@ describe('rendering helpers', () => {
 			{ host: 'other.example', count: 1 },
 			{ host: 'home.ippoan.org', count: 9 },
 		]);
-		expect(renderProtectLines(s)).toEqual([
-			'x-preview.ippoan.org — 名前が開発・社内向けなのに、CF Access の設定が無い (今回の 5 件は遮断済み)',
-			'other.example — 公開してよい host の一覧に無く、CF Access の設定も無い (今回の 1 件は遮断済み)',
+		expect(renderProtectLines(hostsToProtect(s))).toEqual([
+			'x-preview.ippoan.org — 名前が開発・社内向けなのに、CF Access の設定が無い。自前の認証があるかは未確認 (WAF で遮断した分は 5 件)',
+			'other.example — 公開してよい host の一覧に無く、CF Access の設定も無い。自前の認証があるかは未確認 (WAF で遮断した分は 1 件)',
 		]);
-		expect(classificationSubjectSuffix(s)).toBe(' ⚠️要対応 2 host');
-		expect(renderProtectLines(onlyGated)[0]).toMatch(/^なし/);
+		expect(classificationSubjectSuffix(hostsToProtect(s))).toBe(' ⚠️要対応 2 host');
+		expect(renderProtectLines(hostsToProtect(onlyGated))).toEqual(['なし']);
+	});
+
+	it('drops a host only when its own auth was verified and nothing else answered', () => {
+		const s = summarizeCounts(['ok', 'bad', 'extra'].map((n) => ({ host: `${n}-preview.ippoan.org`, count: 1 })));
+		const p = hostsToProtect(s, new Map([
+			['ok-preview.ippoan.org', { verified: ['POST /x'], failed: [], unchecked: [] }],
+			['bad-preview.ippoan.org', { verified: [], failed: ['POST /x (鍵なし 200 / 偽の鍵 200)'], unchecked: [] }],
+			['extra-preview.ippoan.org', { verified: ['POST /x'], failed: [], unchecked: ['GET /z'] }],
+		]));
+		expect(classificationSubjectSuffix(p)).toBe(' ⚠️要対応 2 host');
+		const lines = renderProtectLines(p);
+		expect(lines[0]).toContain('401 を返さない: POST /x (鍵なし 200');
+		expect(lines[1]).toContain('認証を確かめていない成功がある: GET /z');
+		expect(lines[2]).toContain('✅ ok-preview.ippoan.org — 対応不要');
 	});
 
 	it('always renders all 4 category lines (incl 0-count ⚠️/❓), with 0 → なし', () => {
