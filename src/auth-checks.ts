@@ -26,6 +26,8 @@ export interface HostAuth {
 	failed: string[];
 	/** 今回 2xx を返したのに、確認の対象に入っていない口。 */
 	unchecked: string[];
+	/** 閉じた host (DNS に名前が無く、Worker にも届いていない)。 */
+	closed?: boolean;
 }
 
 type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
@@ -78,13 +80,43 @@ async function statusOf(host: string, route: string, bad: boolean, { badKey }: A
 }
 
 /**
- * hosts のうち一覧に載っている host の口をたたき、host ごとにまとめる。一覧を取れなければ空 (= どれも未確認)。
+ * 閉じた host か。閉じた後も、IP を覚えているスキャナーが名前を付けて送ってくるので、WAF の記録には残り続ける。
+ * DNS に名前が無くても Worker の route が残っていれば届くので、Worker に届いた記録が無いことも条件にする。
+ * 名前を引けなかった (障害など) ときは false = 判断しない。
+ */
+async function isClosed(host: string, passed: PassedSummary, fetcher: Fetcher): Promise<boolean> {
+	if (passed.rows.some((r) => r.host.replace(/:\d+$/, '') === host)) return false;
+	try {
+		const answers = await Promise.all(['A', 'AAAA'].map(async (type) => {
+			const res = await fetcher(`https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`, {
+				headers: { Accept: 'application/dns-json' }, signal: AbortSignal.timeout(10000),
+			});
+			return await res.json() as { Status?: number; Answer?: unknown[] };
+		}));
+		// 0 = 名前はあるがレコードが無い / 3 = 名前が無い (NXDOMAIN)
+		return answers.every((a) => (a.Status === 0 || a.Status === 3) && !a.Answer?.length);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 閉じた host を見分け、残りのうち一覧に載っている host の口をたたいて、host ごとにまとめる。
+ * 一覧を取れなければ、口はどれも未確認のまま。
  * passed が無いと、2xx を返した口を照合できないので、その旨を残す。
  */
 export async function runAuthChecks(
 	hosts: Iterable<string>, passed: PassedSummary | null, fetcher: Fetcher = (url, init) => fetch(url, init),
 ): Promise<Map<string, HostAuth>> {
 	const byHost = new Map<string, HostAuth>();
+	const targets = new Set(hosts);
+	if (passed) {
+		await Promise.all(Array.from(targets, async (host) => {
+			if (!(await isClosed(host, passed, fetcher))) return;
+			targets.delete(host);
+			byHost.set(host, { verified: [], failed: [], unchecked: [], closed: true });
+		}));
+	}
 	let config: AuthChecksConfig;
 	try {
 		const res = await fetcher(CONFIG_URL, { signal: AbortSignal.timeout(10000) });
@@ -95,7 +127,6 @@ export async function runAuthChecks(
 		console.error('Failed to read auth-checks.json:', error);
 		return byHost;
 	}
-	const targets = new Set(hosts);
 	const listed = Object.values(config.hosts).flatMap((services) => Object.entries(services)).filter(([, host]) => targets.has(host));
 	await Promise.all(listed.map(async ([service, host]) => {
 		const routes = config.refuse[service] ?? [];

@@ -9,6 +9,7 @@ import {
 	classificationSubjectSuffix,
 	renderProtectLines,
 	hostsToProtect,
+	settledSections,
 	renderClassificationLines,
 	renderClassificationMrkdwn,
 	renderClassificationHtml,
@@ -175,17 +176,24 @@ describe('rendering helpers', () => {
 	});
 
 	it('drops a host only when its own auth was verified and nothing else answered', () => {
-		const s = summarizeCounts(['ok', 'bad', 'extra'].map((n) => ({ host: `${n}-preview.ippoan.org`, count: 1 })));
+		const s = summarizeCounts(['ok', 'bad', 'extra', 'gone'].map((n) => ({ host: `${n}-preview.ippoan.org`, count: 1 })));
 		const p = hostsToProtect(s, new Map([
 			['ok-preview.ippoan.org', { verified: ['POST /x'], failed: [], unchecked: [] }],
 			['bad-preview.ippoan.org', { verified: [], failed: ['POST /x (鍵なし 200 / 偽の鍵 200)'], unchecked: [] }],
+			['gone-preview.ippoan.org', { verified: [], failed: [], unchecked: [], closed: true }],
 			['extra-preview.ippoan.org', { verified: ['POST /x'], failed: [], unchecked: ['GET /z'] }],
 		]));
 		expect(classificationSubjectSuffix(p)).toBe(' ⚠️要対応 2 host');
 		const lines = renderProtectLines(p);
 		expect(lines[0]).toContain('401 を返さない: POST /x (鍵なし 200');
 		expect(lines[1]).toContain('認証を確かめていない成功がある: GET /z');
-		expect(lines[2]).toContain('✅ ok-preview.ippoan.org — 対応不要');
+		// 決めることの無い host は先頭に混ぜず、別の欄に出す
+		expect(lines).toHaveLength(2);
+		expect(settledSections(p).map((x) => [x.title, x.lines])).toEqual([
+			['✅ 認証を確認済みの host', ['ok-preview.ippoan.org — POST /x']],
+			['🔒 閉じた host', ['gone-preview.ippoan.org (1)']],
+		]);
+		expect(settledSections(hostsToProtect(onlyGated))).toEqual([]);
 	});
 
 	it('always renders all 4 category lines (incl 0-count ⚠️/❓), with 0 → なし', () => {

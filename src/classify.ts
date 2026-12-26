@@ -219,6 +219,8 @@ export interface ProtectSummary {
 	hosts: Array<{ host: string; count: number; reason: string }>;
 	/** Access は無いが、自前の認証が効いていることを今回確かめた host と、その口。 */
 	verified: Array<{ host: string; triggers: string[] }>;
+	/** 閉じたので決めなくてよい host。 */
+	closed: Array<{ host: string; count: number }>;
 }
 
 /**
@@ -227,6 +229,7 @@ export interface ProtectSummary {
  */
 export function hostsToProtect(summary: ClassifiedSummary, auth: ReadonlyMap<string, HostAuth> = new Map()): ProtectSummary {
 	const verified: ProtectSummary['verified'] = [];
+	const closed: ProtectSummary['closed'] = [];
 	const hosts = summary.buckets.flatMap((b) => {
 		const reason = ACTIONABLE_REASON[b.category];
 		if (!reason) return [];
@@ -238,22 +241,39 @@ export function hostsToProtect(summary: ClassifiedSummary, auth: ReadonlyMap<str
 		return Array.from(m).flatMap(([host, count]) => {
 			const a = auth.get(host);
 			if (!a) return [{ host, count, reason: `${reason}。自前の認証があるかは未確認` }];
+			if (a.closed) {
+				closed.push({ host, count });
+				return [];
+			}
 			if (a.failed.length > 0) return [{ host, count, reason: `🔴 認証で断るはずの口が 401 を返さない: ${a.failed.join(', ')}` }];
 			if (a.unchecked.length > 0) return [{ host, count, reason: `認証を確かめていない成功がある: ${a.unchecked.slice(0, 5).join(', ')}` }];
 			verified.push({ host, triggers: a.verified });
 			return [];
 		});
 	});
-	return { hosts, verified };
+	return { hosts, verified, closed };
 }
 
 /** 通知の先頭に置く「守るか決める host」。1 host 1 行、無ければその旨 1 行。 */
-export function renderProtectLines({ hosts, verified }: ProtectSummary): string[] {
-	const lines = hosts.length === 0
-		? ['なし']
-		: hosts.map((h) => `${h.host} — ${h.reason} (WAF で遮断した分は ${h.count} 件)`);
-	for (const v of verified) lines.push(`✅ ${v.host} — 対応不要。CF Access は無いが、鍵なし・偽の鍵を 401 で断ることを今回確認 (${v.triggers.join(', ')})`);
-	return lines;
+export function renderProtectLines({ hosts }: ProtectSummary): string[] {
+	if (hosts.length === 0) return ['なし'];
+	return hosts.map((h) => `${h.host} — ${h.reason} (WAF で遮断した分は ${h.count} 件)`);
+}
+
+/** 決めることの無い host の欄。先頭の「守るか決める host」には混ぜない。中身の無い欄は返さない。 */
+export function settledSections({ verified, closed }: ProtectSummary): Array<{ title: string; note: string; lines: string[] }> {
+	return [
+		{
+			title: '✅ 認証を確認済みの host',
+			note: '対応は要りません。CF Access は無いものの、鍵なし・偽の鍵を 401 で断ることを今回確かめました。',
+			lines: verified.map((v) => `${v.host} — ${v.triggers.join(', ')}`),
+		},
+		{
+			title: '🔒 閉じた host',
+			note: '対応は要りません。DNS に名前が無く、Worker にも届いていません。以前の IP を覚えているスキャナーの分だけが WAF に残っています。',
+			lines: closed.map((c) => `${c.host} (${c.count})`),
+		},
+	].filter((s) => s.lines.length > 0);
 }
 
 /** email/Slack の件名末尾に付ける「要対応 N host」。0 件なら空文字。 */

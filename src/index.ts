@@ -7,6 +7,7 @@ import {
 	renderClassificationHtml,
 	renderProtectLines,
 	hostsToProtect,
+	settledSections,
 	renderClassificationMrkdwn,
 	isGeoBlock,
 	summarizeGeo,
@@ -678,6 +679,13 @@ export class NotificationManager extends DurableObject<Env> {
 			});
 		}
 
+		for (const { title, lines } of settledSections(hostsToProtect(summary, stats.auth))) {
+			blocks.push({
+				type: 'section',
+				text: { type: 'mrkdwn', text: `*${title} (対応不要):*\n${lines.map((l) => `• ${l}`).join('\n')}`.slice(0, 3000) }
+			});
+		}
+
 		// Add details for first 5 events
 		const displayEvents = events.slice(0, 5);
 		displayEvents.forEach((event, index) => {
@@ -748,6 +756,9 @@ ${renderEventTable(geoEvents, geo.total)}`
 <ul>${renderGeoLines(hosting).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${renderEventTable(hostingEvents, hosting.total)}`
 			: '';
+		const settledHtml = settledSections(protect).map((s) => `<h2>${s.title}</h2>
+<p>${s.note}</p>
+<ul>${s.lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`).join('\n');
 		const truncatedNote = stats.hostRowsTruncated
 			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類とルール別の合計は全件より少ない可能性があります。</p>`
 			: '';
@@ -777,6 +788,7 @@ ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}
 ${hostingHtml}
+${settledHtml}
 ${renderClassificationHtml(summary, escapeHtml)}
 </body></html>`;
 

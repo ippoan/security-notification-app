@@ -11,10 +11,11 @@ const passed = (...paths: string[]): PassedSummary => ({
 	own: [],
 	rows: [{ host: 'bus-staging:8443', name: 'X', countries: ['US'], ok: 1, redirected: 0, denied: 0, notFound: 0, other: 0, okPaths: paths.map((path) => ({ path, count: 1 })) }],
 });
-/** 一覧の取得には config を、口には respond の status を返す。 */
-const fetcher = (respond: (bad: boolean) => number, list: () => Response = () => Response.json(config)) =>
+const FOUND = { Status: 0, Answer: [{ data: '192.0.2.1' }] };
+/** 一覧の取得には config を、名前の問い合わせには dns を、口には respond の status を返す。 */
+const fetcher = (respond: (bad: boolean) => number, list: () => Response = () => Response.json(config), dns: (url: string) => unknown = () => FOUND) =>
 	vi.fn(async (url: string, init?: RequestInit) =>
-		url.startsWith('https://raw.') ? list() : new Response('x', { status: respond('X-Key' in (init!.headers as object)) }));
+		url.startsWith('https://raw.') ? list() : url.startsWith('https://cloudflare-dns.') ? Response.json(dns(url)) : new Response('x', { status: respond('X-Key' in (init!.headers as object)) }));
 const HOSTS = ['bus-staging', 'other'];
 
 describe('auth checks', () => {
@@ -23,7 +24,7 @@ describe('auth checks', () => {
 		// 確認済みの口の 200 は、正しい鍵を持つ相手だったと言える
 		const r = await runAuthChecks(HOSTS, passed('POST /x', 'GET /y'), f);
 		expect([...r]).toEqual([['bus-staging', { verified: ['POST /x?q=1', 'WS /y'], failed: [], unchecked: [] }]]);
-		const probes = f.mock.calls.slice(1);
+		const probes = f.mock.calls.filter(([url]) => url.startsWith('https://bus'));
 		expect(probes.map(([url, i]) => `${i!.method} ${url}`)).toEqual([
 			'POST https://bus-staging/x?q=1', 'POST https://bus-staging/x?q=1', 'GET https://bus-staging/y', 'GET https://bus-staging/y',
 		]);
@@ -51,6 +52,24 @@ describe('auth checks', () => {
 		const down = await runAuthChecks(HOSTS, passed(), fetcher(() => { throw new Error('down'); }));
 		expect(down.get('bus-staging')!.failed[0]).toContain('鍵なし 0');
 		expect((await runAuthChecks(['empty-staging'], passed(), ok)).size).toBe(0);
+	});
+
+	it('marks a host closed only when DNS has no record and nothing reached a Worker', async () => {
+		const run = (dns: (url: string) => unknown, p: PassedSummary | null = { rows: [], own: [] }) => runAuthChecks(['gone', 'bus-staging'], p, fetcher(() => 401, undefined, dns));
+		const gone = (answer: unknown) => (url: string) => (url.includes('name=gone&') ? answer : FOUND);
+		for (const answer of [{ Status: 3 }, { Status: 0 }]) {
+			const r = await run(gone(answer));
+			expect(r.get('gone')!.closed).toBe(true);
+			expect(r.get('bus-staging')!.verified).toHaveLength(2);
+		}
+		// AAAA だけある・問い合わせの失敗・Worker に届いている・ログが無い、は閉じたとしない
+		expect((await run((url) => (url.includes('type=AAAA') ? FOUND : { Status: 3 }))).has('gone')).toBe(false);
+		expect((await run(gone({ Status: 2 }))).has('gone')).toBe(false);
+		expect((await run(() => { throw new Error('down'); })).has('gone')).toBe(false);
+		expect((await run(gone({ Status: 3 }), null)).has('gone')).toBe(false);
+		const reached = passed('GET /');
+		reached.rows[0].host = 'gone:8443';
+		expect((await run(gone({ Status: 3 }), reached)).has('gone')).toBe(false);
 	});
 
 	it('verifies nothing when the shared list is unavailable or malformed', async () => {
