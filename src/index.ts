@@ -7,6 +7,7 @@ import {
 	renderClassificationHtml,
 	renderProtectLines,
 	hostsToProtect,
+	settledSections,
 	renderClassificationMrkdwn,
 	isGeoBlock,
 	summarizeGeo,
@@ -310,21 +311,21 @@ export class NotificationManager extends DurableObject<Env> {
 		try {
 			const accountId = (this.env as unknown as { CLOUDFLARE_ACCOUNT_ID: string }).CLOUDFLARE_ACCOUNT_ID;
 			const apiToken = await readApiToken(this.env);
-			const run = async (paths: boolean) => {
+			const run = async (kind: 'all' | 'paths' | 'tests') => {
 				const response = await fetch(
 					`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/observability/telemetry/query`,
 					{
 						method: 'POST',
 						headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
-						body: JSON.stringify(passedQuery(startTime, endTime, paths)),
+						body: JSON.stringify(passedQuery(startTime, endTime, kind)),
 						signal: AbortSignal.timeout(30000),
 					},
 				);
 				if (!response.ok) throw new Error(`Observability API error: ${response.status}`);
 				return parsePassed(await response.json());
 			};
-			const [rows, okPathRows] = await Promise.all([run(false), run(true)]);
-			return { summary: summarizePassed(rows, okPathRows), notFound: rows.filter((r) => r.status === 404) };
+			const [rows, okPathRows, testRows] = await Promise.all([run('all'), run('paths'), run('tests')]);
+			return { summary: summarizePassed(rows, okPathRows, testRows), notFound: rows.filter((r) => r.status === 404) };
 		} catch (error) {
 			console.error('Failed to fetch networks from Workers Observability:', error);
 			return null;
@@ -678,6 +679,13 @@ export class NotificationManager extends DurableObject<Env> {
 			});
 		}
 
+		for (const { title, lines } of settledSections(hostsToProtect(summary, stats.auth))) {
+			blocks.push({
+				type: 'section',
+				text: { type: 'mrkdwn', text: `*${title} (対応不要):*\n${lines.map((l) => `• ${l}`).join('\n')}`.slice(0, 3000) }
+			});
+		}
+
 		// Add details for first 5 events
 		const displayEvents = events.slice(0, 5);
 		displayEvents.forEach((event, index) => {
@@ -748,6 +756,9 @@ ${renderEventTable(geoEvents, geo.total)}`
 <ul>${renderGeoLines(hosting).map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
 ${renderEventTable(hostingEvents, hosting.total)}`
 			: '';
+		const settledHtml = settledSections(protect).map((s) => `<h2>${s.title}</h2>
+<p>${s.note}</p>
+<ul>${s.lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`).join('\n');
 		const truncatedNote = stats.hostRowsTruncated
 			? `<p>※ host 別の内訳は 1 zone あたり ${HOST_ROWS_LIMIT_PER_ZONE} 行までで数えたため、分類とルール別の合計は全件より少ない可能性があります。</p>`
 			: '';
@@ -777,6 +788,7 @@ ${truncatedNote}
 ${renderEventTable(events, stats.total)}
 ${geoHtml}
 ${hostingHtml}
+${settledHtml}
 ${renderClassificationHtml(summary, escapeHtml)}
 </body></html>`;
 

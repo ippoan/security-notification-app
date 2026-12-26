@@ -176,6 +176,30 @@ describe('daily totals come from the aggregate query', () => {
 		expect(blocks).not.toContain(hostingRule);
 	});
 
+	it('puts a closed host in its own section', async () => {
+		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-closed'));
+		await stub.addEndpoint(createTestEndpoint({ id: 'csl', type: 'slack', url: 'https://hook.example/csl' }));
+		const calls: { url: string; body: any }[] = [];
+		(global.fetch as any) = vi.fn(async (url: string, init?: RequestInit) => {
+			calls.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
+			if (url.includes('cloudflare-dns.com')) return Response.json({ Status: 3 });
+			if (url.includes('/telemetry/query')) return Response.json({ result: { calculations: [{ aggregates: [] }] } });
+			return Response.json({ data: { viewer: { zones: [{
+				firewallEventsAdaptive: [detail('c', '2026-12-14T20:00:00Z', 'gone.x-staging.ippoan.org')],
+				hostRows: [{ clientRequestHTTPHost: 'gone.x-staging.ippoan.org', sampleInterval: 2 }],
+				count_block: [{ count: 2 }],
+			}] } }, result: [] });
+		});
+
+		await stub.checkAndNotifySecurityEvents(true);
+
+		const sl = calls.find((c) => c.url === 'https://hook.example/csl')!.body;
+		expect(sl.text).not.toContain('要対応');
+		const texts = sl.blocks.map((b: any) => b.text?.text ?? '');
+		expect(texts.find((t: string) => t.includes('守るか決める host'))).toContain('• なし');
+		expect(texts.find((t: string) => t.includes('閉じた host'))).toContain('gone.x-staging.ippoan.org (2)');
+	});
+
 	it('handles a batch that has only geo blocks (no aggregate stats)', async () => {
 		const stub = testEnv.NOTIFICATION_MANAGER.get(testEnv.NOTIFICATION_MANAGER.idFromName('daily-geo-only'));
 		await stub.addEndpoint(createTestEndpoint({ id: 'gwo', type: 'webhook', url: 'https://hook.example/gwo' }));
